@@ -282,7 +282,7 @@ GitRefs listGitRefs(const std::string& repo) {
     GitRefs r;
     std::string out;
     int rc = 0;
-    if (!runCommand(git(repo) + "for-each-ref --format=%(refname) refs/heads refs/remotes refs/tags", out, rc) || rc != 0)
+    if (!runCommand(git(repo) + "for-each-ref " + shellQuote("--format=%(refname)") + " refs/heads refs/remotes refs/tags", out, rc) || rc != 0)
         return r;
     for (const auto& line0 : d2d::split(out, '\n')) {
         std::string line = d2d::trim(line0);
@@ -293,7 +293,7 @@ GitRefs listGitRefs(const std::string& repo) {
     }
     std::stable_partition(r.branches.begin(), r.branches.end(),
                           [](const std::string& b) { return b.find('/') == std::string::npos; });
-    if (runCommand(git(repo) + "log -30 --format=%h%x09%s", out, rc) && rc == 0) {
+    if (runCommand(git(repo) + "log -30 " + shellQuote("--format=%h%x09%s"), out, rc) && rc == 0) {
         for (const auto& line : d2d::split(out, '\n')) {
             size_t tab = line.find('\t');
             if (tab != std::string::npos) r.commits.emplace_back(line.substr(0, tab), d2d::trim(line.substr(tab + 1)));
