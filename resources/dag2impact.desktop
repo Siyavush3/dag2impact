@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=dag2impact
+GenericName=Pull request blast radius
+GenericName[ru]=Радиус поражения pull request
+Comment=Schema drift and downstream impact of changes in DDL, SQL and DAGs
+Comment[ru]=Изменения схем и их влияние на таблицы и DAG ниже по графу
+Exec=dag2impact-gui %F
+Icon=dag2impact
+Terminal=false
+Categories=Development;Database;
+MimeType=inode/directory;

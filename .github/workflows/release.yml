@@ -1,0 +1,172 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          # Qt 6 needs Windows 10+. The 32-bit build uses Qt 5.15 and also works on Windows 7 SP1.
+          - { arch: x64, platform: x64, zip: win64, qt: "6.8.3", qt_arch: win64_msvc2022_64 }
+          - { arch: x86, platform: Win32, zip: win32, qt: "5.15.2", qt_arch: win32_msvc2019 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ matrix.qt }}
+          arch: ${{ matrix.qt_arch }}
+          cache: true
+      - name: Version
+        id: ver
+        shell: bash
+        run: echo "version=$(sed -n 's/^ *VERSION \([0-9.]*\)$/\1/p' CMakeLists.txt | head -1)" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: |
+          cmake -S . -B build -A ${{ matrix.platform }}
+          cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Install (with Qt libraries)
+        run: cmake --install build --config Release --prefix dist
+      - name: Check the installed app starts
+        shell: pwsh
+        run: |
+          # Only the DLLs next to the app may be used, as on a user's computer.
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $p = Start-Process -FilePath .\dist\bin\dag2impact-gui.exe -Wait -PassThru -NoNewWindow `
+               -ArgumentList @("--self-test", "`"$PWD\selftest-out`"", "--base", "`"$PWD\examples\base`"", "--head", "`"$PWD\examples\head`"")
+          if ($p.ExitCode -ne 0) { Write-Error "self-test failed: $($p.ExitCode)"; exit 1 }
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          $name = "dag2impact-${{ steps.ver.outputs.version }}-${{ matrix.zip }}"
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item -Recurse dist $name
+          Compress-Archive -Path $name -DestinationPath "out\$name.zip"
+          # The command line tool alone: one file, no Qt needed.
+          Copy-Item dist\bin\dag2impact.exe "out\dag2impact-windows-${{ matrix.arch }}.exe"
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc /Q "/DAppVersion=${{ steps.ver.outputs.version }}" "/DArch=${{ matrix.arch }}" "/DSourceDir=$PWD\dist" "/DOutputDir=$PWD\out" packaging\windows\dag2impact.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ matrix.arch }}
+          path: out/*
+
+  linux:
+    name: Linux x64
+    # The oldest supported runner, so the binaries work on older systems (Qt 6.2, glibc 2.35).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Qt
+        run: sudo apt-get update && sudo apt-get install -y qt6-base-dev qt6-qpa-plugins libgl1-mesa-dev
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Packages
+        run: |
+          cd build
+          cpack -G "TGZ;DEB"
+          mkdir -p ../out
+          cp dag2impact-*.tar.gz dag2impact_*.deb ../out/
+          strip -o ../out/dag2impact-linux-x64 dag2impact
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-x64
+          path: out/*
+
+  macos:
+    name: macOS universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          arch: clang_64
+          cache: true
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+          cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Package
+        run: |
+          cd build
+          cpack -G TGZ
+          mkdir -p ../out
+          cp dag2impact-*.tar.gz ../out/
+          cp dag2impact ../out/dag2impact-macos
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: out/*
+
+  publish:
+    name: Publish release
+    needs: [windows, linux, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums and notes
+        run: |
+          cd assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on && /^\[/ { next }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          cat >> notes.md <<'NOTES'
+
+          ### Which file to download / Какой файл скачать
+
+          | System / Система | File / Файл |
+          |---|---|
+          | Windows 10/11 64-bit | `dag2impact-*-setup-x64.exe` (installer / установщик) or `dag2impact-*-win64.zip` (portable) |
+          | Windows 7/8/10 32-bit | `dag2impact-*-setup-x86.exe` or `dag2impact-*-win32.zip` |
+          | Windows, command line only | `dag2impact-windows-x64.exe` / `dag2impact-windows-x86.exe` (one file / один файл) |
+          | Debian / Ubuntu 22.04+ | `dag2impact_*_amd64.deb` (app + command line) |
+          | Other Linux | `dag2impact-*-Linux.tar.gz` (the app needs Qt 6) or the single command line file `dag2impact-linux-x64` |
+          | macOS 12+ (Intel and Apple Silicon) | `dag2impact-*-Darwin.tar.gz` (dag2impact.app + command line) or `dag2impact-macos` |
+          NOTES
+          cat notes.md
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: dag2impact ${{ github.ref_name }}
+          body_path: notes.md
+          files: assets/*
+          fail_on_unmatched_files: true

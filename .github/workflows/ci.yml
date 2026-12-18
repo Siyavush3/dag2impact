@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux GCC + Qt 6, os: ubuntu-latest, qt: apt, cmake_args: "" }
+          - { name: Linux Clang (no GUI), os: ubuntu-latest, qt: none, cmake_args: "-DCMAKE_CXX_COMPILER=clang++ -DDAG2IMPACT_BUILD_GUI=OFF" }
+          - { name: Windows MSVC x64 + Qt 6, os: windows-latest, qt: "6.8.3", qt_arch: win64_msvc2022_64, cmake_args: "-A x64" }
+          - { name: Windows MSVC x86 + Qt 5.15, os: windows-latest, qt: "5.15.2", qt_arch: win32_msvc2019, cmake_args: "-A Win32" }
+          - { name: macOS + Qt 6, os: macos-latest, qt: "6.8.3", qt_arch: clang_64, cmake_args: "-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0" }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Qt (apt)
+        if: matrix.qt == 'apt'
+        run: sudo apt-get update && sudo apt-get install -y qt6-base-dev qt6-qpa-plugins libgl1-mesa-dev
+      - name: Install Qt
+        if: matrix.qt != 'apt' && matrix.qt != 'none'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ matrix.qt }}
+          arch: ${{ matrix.qt_arch }}
+          cache: true
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  gate:
+    name: Example CI gate (folders and git)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DDAG2IMPACT_BUILD_TESTS=OFF -DDAG2IMPACT_BUILD_GUI=OFF
+          cmake --build build --parallel
+      - name: Two folders
+        run: |
+          ./build/dag2impact --base examples/base --head examples/head -o impact
+          python3 -c "import json; r = json.load(open('impact/impact.json')); assert r['verdict'] == 'breaking', r['verdict']; print(r['summary'])"
+          set +e
+          ./build/dag2impact --base examples/base --head examples/head -f md -o - --fail-on breaking > comment.md
+          rc=$?
+          set -e
+          test "$rc" = 3
+          grep -q "Broken links" comment.md
+      - name: Two revisions of a git repository
+        run: |
+          mkdir repo && cp -r examples/base/. repo/
+          cd repo
+          git init -q -b main
+          git -c user.name=ci -c user.email=ci@example.com add -A
+          git -c user.name=ci -c user.email=ci@example.com commit -q -m base
+          git checkout -q -b feature
+          rm -rf ./* .github && cp -r ../examples/head/. .
+          git -c user.name=ci -c user.email=ci@example.com add -A
+          git -c user.name=ci -c user.email=ci@example.com commit -q -m head
+          ../build/dag2impact --repo . --base main --head feature -f md -o - --lang ru | tee ../git.md
+          grep -q "raw.refunds" ../git.md

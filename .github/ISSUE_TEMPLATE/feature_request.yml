@@ -1,0 +1,16 @@
+name: Feature request
+description: A change type, DDL syntax, output format or CI integration that is missing
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What do you need?
+      description: For example a schema change that should be breaking, a table engine or a CI system.
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Example (before and after)
+      render: sql

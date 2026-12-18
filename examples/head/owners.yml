@@ -1,0 +1,8 @@
+# Who owns what: table patterns, dag:<pattern>, or paths with a '/'.
+owners:
+  raw.*: "@data-platform"
+  stg.*: "@data-platform"
+  dm.*: "@data-engineering"
+  mart.daily_revenue: ["@finance-analytics"]
+  mart.customer_ltv: ["@crm-analytics"]
+  dag:events_*: "@product-analytics"

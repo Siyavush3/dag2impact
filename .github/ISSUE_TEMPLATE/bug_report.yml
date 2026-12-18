@@ -1,0 +1,42 @@
+name: Bug report
+description: A change is classified wrong, an impact is missing, or the tool fails
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! A small sample of the change (before and after) is the most useful part of a report.
+        Please remove secrets and internal names first.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `dag2impact --version`
+      placeholder: dag2impact 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: dialect
+    attributes:
+      label: What changed
+      options: [DDL (ClickHouse), DDL (PostgreSQL / Greenplum), SQL, Airflow / Python DAG, git or command line, other]
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      render: shell
+  - type: textarea
+    id: sample
+    attributes:
+      label: The change: DDL, SQL or DAG code before and after (small samples)
+      render: sql
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What dag2impact generated, and what you expected
+    validations:
+      required: true
