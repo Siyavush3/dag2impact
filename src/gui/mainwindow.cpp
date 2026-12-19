@@ -177,6 +177,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
 MainWindow::~MainWindow() {
     if (worker_) worker_->wait();
+    if (histWorker_) histWorker_->wait();
 }
 
 void MainWindow::buildUi() {
@@ -346,7 +347,7 @@ void MainWindow::buildUi() {
     rvb->addWidget(verdict_);
     auto* top = new QHBoxLayout;
     top->setSpacing(8);
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < kStats; ++i) {
         statFrame_[i] = new QFrame;
         statFrame_[i]->setObjectName("stat");
         auto* fv = new QVBoxLayout(statFrame_[i]);
@@ -454,10 +455,74 @@ void MainWindow::buildUi() {
     radiusSplit->setSizes({380, 560});
     tabs_->addTab(radiusSplit, "");
 
+    // Recalculation
+    auto* recalcPage = new QWidget;
+    auto* rcv = new QVBoxLayout(recalcPage);
+    rcv->setContentsMargins(0, 6, 0, 0);
+    recalcHint_ = new QLabel;
+    recalcHint_->setWordWrap(true);
+    recalcHint_->setObjectName("summaryNote");
+    rcv->addWidget(recalcHint_);
+    recalc_ = new QTreeWidget;
+    recalc_->setColumnCount(4);
+    recalc_->setUniformRowHeights(true);
+    recalc_->setAlternatingRowColors(true);
+    recalc_->header()->setStretchLastSection(true);
+    rcv->addWidget(recalc_, 1);
+    tabs_->addTab(recalcPage, "");
+
     // Report
     report_ = new QTextBrowser;
     report_->setOpenLinks(false);
     tabs_->addTab(report_, "");
+
+    // History
+    auto* histPage = new QWidget;
+    auto* hv = new QVBoxLayout(histPage);
+    hv->setContentsMargins(0, 6, 0, 0);
+    auto* hb = new QHBoxLayout;
+    histRangeLabel_ = new QLabel;
+    histRange_ = new QComboBox;
+    histRange_->setEditable(true);
+    histRange_->setMinimumWidth(160);
+    histMaxLabel_ = new QLabel;
+    histMax_ = new QSpinBox;
+    histMax_->setRange(0, 100000);
+    histMax_->setValue(50);
+    histBtn_ = new QPushButton;
+    histBtn_->setObjectName("primary");
+    histFilter_ = new QLineEdit;
+    histFilter_->setClearButtonEnabled(true);
+    histReportBtn_ = new QPushButton;
+    histReportBtn_->setEnabled(false);
+    hb->addWidget(histRangeLabel_);
+    hb->addWidget(histRange_);
+    hb->addWidget(histMaxLabel_);
+    hb->addWidget(histMax_);
+    hb->addWidget(histBtn_);
+    hb->addWidget(histFilter_, 1);
+    hb->addWidget(histReportBtn_);
+    hv->addLayout(hb);
+    histHint_ = new QLabel;
+    histHint_->setWordWrap(true);
+    histHint_->setObjectName("summaryNote");
+    hv->addWidget(histHint_);
+    auto* histSplit = new QSplitter(Qt::Vertical);
+    history_ = new QTreeWidget;
+    history_->setRootIsDecorated(false);
+    history_->setAlternatingRowColors(true);
+    history_->setUniformRowHeights(true);
+    history_->setColumnCount(7);
+    history_->header()->setStretchLastSection(false);
+    history_->header()->setSectionResizeMode(4, QHeaderView::Stretch);
+    histDetails_ = new QTextBrowser;
+    histDetails_->setOpenLinks(false);
+    histSplit->addWidget(history_);
+    histSplit->addWidget(histDetails_);
+    histSplit->setStretchFactor(0, 3);
+    histSplit->setStretchFactor(1, 2);
+    hv->addWidget(histSplit, 1);
+    tabs_->addTab(histPage, "");
 
     // Log
     log_ = new QPlainTextEdit;
@@ -503,6 +568,15 @@ void MainWindow::buildUi() {
     connect(drawioBtn_, &QPushButton::clicked, this, [this]() { openDrawio(); });
     connect(folderBtn_, &QPushButton::clicked, this, [this]() { openOutputFolder(); });
     connect(levelFilter_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { fillChanges(); });
+    connect(histBtn_, &QPushButton::clicked, this, [this]() { startHistory(); });
+    connect(histReportBtn_, &QPushButton::clicked, this, [this]() { openHistoryReport(); });
+    connect(histFilter_, &QLineEdit::textChanged, this, [this](const QString&) { fillHistory(); });
+    connect(history_, &QTreeWidget::currentItemChanged, this,
+            [this](QTreeWidgetItem* item, QTreeWidgetItem*) { showHistoryStep(item); });
+    connect(histDetails_, &QTextBrowser::anchorClicked, this, [this](const QUrl& url) {
+        QString t = url.toString();
+        if (t.startsWith("obj:")) histFilter_->setText(t.mid(4));
+    });
     connect(changes_, &QTreeWidget::currentItemChanged, this,
             [this](QTreeWidgetItem* item, QTreeWidgetItem*) { showChange(item); });
     connect(radiusView_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { fillRadius(); });
@@ -653,12 +727,32 @@ void MainWindow::retranslate() {
     copyMdBtn_->setText(L("Copy Markdown for the PR"));
     drawioBtn_->setText(L("Open in draw.io"));
     folderBtn_->setText(L("Open folder"));
-    const char* statNames[] = {"breaking", "warnings", "safe", "broken links", "final marts", "DAGs"};
-    for (int i = 0; i < 6; ++i) statLbl_[i]->setText(L(statNames[i]));
+    const char* statNames[] = {"breaking", "warnings", "safe", "broken links", "final marts", "DAGs", "marts to recalc."};
+    for (int i = 0; i < kStats; ++i) statLbl_[i]->setText(L(statNames[i]));
     tabs_->setTabText(0, L("Changes"));
     tabs_->setTabText(1, L("Blast radius"));
-    tabs_->setTabText(2, L("Report"));
-    tabs_->setTabText(3, L("Log"));
+    tabs_->setTabText(2, L("Recalculation"));
+    tabs_->setTabText(3, L("Report"));
+    tabs_->setTabText(4, L("History"));
+    tabs_->setTabText(5, L("Log"));
+    recalc_->setHeaderLabels({L("Table and columns"), L("Hop"), L("From"), L("How it is computed now")});
+    histRangeLabel_->setText(L("Branch"));
+    histRange_->setToolTip(L("A branch, a tag or a range such as v1.0..main"));
+    histMaxLabel_->setText(L("Commits"));
+    histMax_->setSpecialValueText(L("all"));
+    histMax_->setToolTip(L("The latest N commits of the branch (first parents: merges of pull requests)"));
+    histBtn_->setText(L("Analyze history"));
+    histFilter_->setPlaceholderText(L("Filter: table, column or DAG"));
+    histReportBtn_->setText(L("Open report"));
+    history_->setHeaderLabels({L("Level"), L("Date"), L("Commit"), L("Author"), L("Subject"), L("Changes"),
+                               L("Marts to recalc.")});
+    fillRecalc();
+    if (lastHistory_ && lastHistory_->ok) fillHistory();
+    else
+        histHint_->setText(srcKind_->currentIndex() == 1
+                               ? L("Every commit of the branch is compared with the one before it: when each "
+                                   "contract changed, who changed it, and what had to be recalculated.")
+                               : L("The history needs a git repository: choose \"Git repository\" in step 1."));
     filterLabel_->setText(L("Show"));
     levelFilter_->setItemText(0, L("All changes"));
     levelFilter_->setItemText(1, L("Breaking"));
@@ -701,7 +795,17 @@ void MainWindow::retranslate() {
     if (status_->text().isEmpty() || !last_) status_->setText(L("Ready"));
 }
 
-void MainWindow::updateSourceUi() { srcStack_->setCurrentIndex(srcKind_->currentIndex()); }
+void MainWindow::updateSourceUi() {
+    srcStack_->setCurrentIndex(srcKind_->currentIndex());
+    const bool git = srcKind_->currentIndex() == 1;
+    histBtn_->setEnabled(git && !histWorker_);
+    histRange_->setEnabled(git);
+    histMax_->setEnabled(git);
+    if (!lastHistory_)
+        histHint_->setText(git ? L("Every commit of the branch is compared with the one before it: when each contract "
+                                   "changed, who changed it, and what had to be recalculated.")
+                               : L("The history needs a git repository: choose \"Git repository\" in step 1."));
+}
 
 void MainWindow::refreshRefs() {
     QString repo = QDir::fromNativeSeparators(repo_->text().trimmed());
@@ -740,6 +844,15 @@ void MainWindow::refreshRefs() {
     if (keepHead.isEmpty()) keepHead = "HEAD";
     setRev(baseRev_, keepBase);
     setRev(headRev_, keepHead);
+    QString keepRange = histRange_->currentText();
+    histRange_->clear();
+    histRange_->addItem("HEAD", "HEAD");
+    for (const auto& b : refs.branches) histRange_->addItem(qs(b), qs(b));
+    if (!refs.current.empty() && refs.current != "HEAD") {
+        int at = histRange_->findData(qs(refs.current));
+        if (at > 0) keepRange = keepRange.isEmpty() || keepRange == "HEAD" ? qs(refs.current) : keepRange;
+    }
+    if (!keepRange.isEmpty()) histRange_->setCurrentText(keepRange);
     status_->setText(L("Branches: %1, tags: %2").arg(refs.branches.size()).arg(refs.tags.size()));
 }
 
@@ -902,7 +1015,7 @@ void MainWindow::onFinished(std::shared_ptr<RunOutput> out) {
         if (fresh) {
             log(L("error: ") + qs(out->error));
             status_->setText(L("Error"));
-            tabs_->setCurrentIndex(3);
+            tabs_->setCurrentIndex(5);
             QMessageBox::warning(this, "dag2impact", qs(out->error));
         }
         return;
@@ -946,6 +1059,7 @@ void MainWindow::onFinished(std::shared_ptr<RunOutput> out) {
 
     fillChanges();
     fillRadius();
+    fillRecalc();
     renderReport();
     if (fresh) {
         tabs_->setCurrentIndex(0);
@@ -957,7 +1071,7 @@ void MainWindow::onFinished(std::shared_ptr<RunOutput> out) {
 
 void MainWindow::fillStats() {
     const bool have = last_ && last_->ok;
-    int values[6] = {0, 0, 0, 0, 0, 0};
+    int values[kStats] = {0, 0, 0, 0, 0, 0, 0};
     if (have) {
         const auto& a = last_->result.analysis;
         values[0] = a.count(imp::Level::Breaking);
@@ -966,12 +1080,14 @@ void MainWindow::fillStats() {
         values[3] = static_cast<int>(a.broken.size());
         values[4] = a.affectedFinals();
         values[5] = a.affectedDags();
+        values[6] = a.recalcFinals();
     }
     const imp::Level colors[] = {imp::Level::Breaking, imp::Level::Warning, imp::Level::Safe, imp::Level::Breaking};
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < kStats; ++i) {
         statNum_[i]->setText(have ? QString::number(values[i]) : QString::fromUtf8("—"));
         QString style;
         if (have && i < 4 && values[i] > 0) style = "color: " + levelColor(colors[i]).name() + ";";
+        if (have && i == 6 && values[i] > 0) style = "color: " + levelColor(imp::Level::Warning).name() + ";";
         statNum_[i]->setStyleSheet(style);
     }
 }
@@ -1018,7 +1134,7 @@ void MainWindow::fillChanges() {
     for (size_t i : order) {
         const auto& c = a.changes[i];
         if (!shown(c.level)) continue;
-        QString obj = d2d::startsWith(c.object, "file:") ? QString("SQL") : qs(a.label(c.object));
+        QString obj = qs(imp::changeObject(a, c));
         if (d2d::startsWith(c.object, "dag:")) obj = "DAG " + obj;
         QString what = plain(imp::describeChange(c, lang));
         if (!c.note.empty()) what += QString::fromUtf8(" — ") + qs(imp::explain(c.note, lang));
@@ -1258,6 +1374,271 @@ void MainWindow::showEntity(const QString& qid) {
     entityDetails_->setHtml(html + "</body></html>");
 }
 
+void MainWindow::fillRecalc() {
+    recalc_->clear();
+    if (!last_ || !last_->ok) {
+        recalcHint_->setText(L("Columns whose values will change: formulas, filters and parameters that changed, "
+                               "and everything computed from them downstream."));
+        return;
+    }
+    const imp::Analysis& a = last_->result.analysis;
+    auto rec = imp::recalcByTable(a);
+    if (rec.empty()) {
+        recalcHint_->setText(L("No column is computed differently: data in the tables stays as it is."));
+        return;
+    }
+    QStringList finals;
+    for (const auto& t : rec) {
+        if (t.final) finals << qs(a.label(t.table));
+    }
+    recalcHint_->setText(
+        L("Values of these columns will differ from what the tables hold now.") +
+        (finals.isEmpty() ? QString()
+                          : " " + L("Final marts that need a backfill of the history: %1.").arg(finals.join(", "))));
+    for (const auto& t : rec) {
+        auto* top = new QTreeWidgetItem(recalc_);
+        QString name = qs(a.label(t.table));
+        if (t.final) name += "  ·  " + L("final");
+        top->setText(0, name);
+        top->setText(1, t.hop == 0 ? L("changed") : QString::number(t.hop));
+        QStringList via;
+        for (const auto& v : t.via) via << qs(v);
+        top->setText(2, via.join(", "));
+        QStringList cols;
+        if (t.allRows) cols << L("all rows");
+        for (const auto& c : t.columns) cols << qs(c);
+        top->setText(3, cols.join(", "));
+        top->setData(0, Qt::UserRole, qs(t.table));
+        QFont f = top->font(0);
+        f.setBold(true);
+        top->setFont(0, f);
+        QColor c = t.hop == 0 ? levelColor(imp::Level::Warning) : themeIsDark() ? QColor("#ffa657") : QColor("#bc4c00");
+        top->setForeground(1, c);
+        for (const imp::Recalc* r : t.items) {
+            auto* it = new QTreeWidgetItem(top);
+            it->setText(0, r->column.empty() ? L("all rows") : qs(r->column));
+            it->setText(1, r->hop == 0 ? L("changed") : QString::number(r->hop));
+            it->setText(2, qs(r->via));
+            it->setText(3, plain(r->expr) + (r->file.empty() ? QString() : "   (" + qs(r->file) + ")"));
+            it->setToolTip(3, qs(r->expr));
+        }
+        top->setExpanded(rec.size() <= 12);
+    }
+    for (int c = 0; c < 3; ++c) recalc_->resizeColumnToContents(c);
+}
+
+std::shared_ptr<HistoryOutput> runHistoryAnalysis(const imp::RunOptions& opt, const std::string& range, int maxCommits) {
+    auto out = std::make_shared<HistoryOutput>();
+    out->options = opt;
+    out->range = range;
+    QElapsedTimer timer;
+    timer.start();
+    auto logFn = [&out](const std::string& line) { out->log.push_back(line); };
+    try {
+        imp::RunOptions ro = opt;
+        ro.output = "-";  // nothing written: the app shows it
+        imp::HistoryRun hr;
+        if (imp::runHistory(ro, range, maxCommits, hr, out->error, logFn) == imp::kExitOk) {
+            out->history = std::move(hr.history);
+            out->ok = true;
+        }
+    } catch (const std::exception& e) {
+        out->error = std::string("internal error: ") + e.what();
+    }
+    out->seconds = static_cast<double>(timer.elapsed()) / 1000.0;
+    return out;
+}
+
+void MainWindow::startHistory() {
+    if (histWorker_) return;
+    if (srcKind_->currentIndex() != 1) {
+        QMessageBox::information(this, "dag2impact", L("The history needs a git repository: choose \"Git repository\" in step 1."));
+        return;
+    }
+    QString r = QDir::fromNativeSeparators(repo_->text().trimmed());
+    if (r.isEmpty()) {
+        QMessageBox::information(this, "dag2impact", L("Choose the git repository."));
+        return;
+    }
+    imp::RunOptions opt;
+    QString error;
+    if (!collectOptions(opt, error)) {
+        // Base is not needed for the history.
+        opt = imp::RunOptions();
+    }
+    opt.repo = us(r);
+    QString owners = owners_->text().trimmed();
+    if (!owners.isEmpty()) opt.ownersFile = us(QDir::fromNativeSeparators(owners));
+    opt.impact.maxDepth = depth_->value();
+    opt.lang = language() == Lang::Ru ? "ru" : "en";
+    QString range = histRange_->currentText().trimmed();
+    int idx = histRange_->findText(range);
+    if (idx >= 0 && !histRange_->itemData(idx).toString().isEmpty()) range = histRange_->itemData(idx).toString();
+    if (range.isEmpty()) range = "HEAD";
+    int maxCommits = histMax_->value();
+    saveSettings();
+    histBtn_->setEnabled(false);
+    QApplication::setOverrideCursor(Qt::BusyCursor);
+    status_->setText(L("Reading the history of %1...").arg(range));
+    log(L("History of %1...").arg(range));
+    auto holder = std::make_shared<std::shared_ptr<HistoryOutput>>();
+    std::string rs = us(range);
+    histWorker_ = QThread::create([opt, rs, maxCommits, holder]() { *holder = runHistoryAnalysis(opt, rs, maxCommits); });
+    connect(histWorker_, &QThread::finished, this, [this, holder]() {
+        histWorker_->deleteLater();
+        histWorker_ = nullptr;
+        histBtn_->setEnabled(true);
+        QApplication::restoreOverrideCursor();
+        onHistory(*holder);
+    });
+    histWorker_->start();
+}
+
+void MainWindow::onHistory(std::shared_ptr<HistoryOutput> out) {
+    if (!out) return;
+    for (const auto& l : out->log) log(qs(l));
+    if (!out->ok) {
+        log(L("error: ") + qs(out->error));
+        status_->setText(L("Error"));
+        QMessageBox::warning(this, "dag2impact", qs(out->error));
+        return;
+    }
+    lastHistory_ = out;
+    histReportBtn_->setEnabled(true);
+    fillHistory();
+    tabs_->setCurrentIndex(4);
+    const auto& h = out->history;
+    status_->setText(L("History: %1 commits in %2 s").arg(h.steps.size()).arg(out->seconds, 0, 'f', 1));
+}
+
+void MainWindow::fillHistory() {
+    history_->clear();
+    histDetails_->clear();
+    if (!lastHistory_ || !lastHistory_->ok) return;
+    const imp::HistoryResult& h = lastHistory_->history;
+    const QString filter = histFilter_->text().trimmed().toLower();
+    int withChanges = 0;
+    for (const auto& s : h.steps) withChanges += s.analyzed && !s.analysis.changes.empty();
+    histHint_->setText(L("%1 commits, %2 with changes in contracts or data, %3 breaking.")
+                           .arg(h.steps.size())
+                           .arg(withChanges)
+                           .arg(h.stepsWith(imp::Level::Breaking)) +
+                       (filter.isEmpty() ? QString() : "  " + L("Only commits that change \"%1\".").arg(filter)));
+    // Newest first.
+    for (size_t k = h.steps.size(); k-- > 0;) {
+        const imp::HistoryStep& s = h.steps[k];
+        const imp::Analysis& a = s.analysis;
+        if (!s.analyzed || a.changes.empty()) continue;
+        if (!filter.isEmpty()) {
+            bool hit = false;
+            for (const auto& c : a.changes) {
+                QString obj = qs(a.label(c.object) + (c.column.empty() ? "" : "." + c.column)).toLower();
+                hit = hit || obj.contains(filter) || qs(c.file).toLower().contains(filter);
+            }
+            if (!hit) continue;
+        }
+        auto* it = new QTreeWidgetItem(history_);
+        it->setText(0, levelLabel(a.verdict));
+        it->setForeground(0, levelColor(a.verdict));
+        it->setText(1, qs(s.commit.date));
+        it->setText(2, qs(s.commit.shortId));
+        it->setText(3, qs(s.commit.author));
+        it->setText(4, qs(s.commit.subject));
+        it->setToolTip(4, qs(s.commit.subject));
+        it->setText(5, QString::fromUtf8("%1 / %2 / %3")
+                           .arg(a.count(imp::Level::Breaking))
+                           .arg(a.count(imp::Level::Warning))
+                           .arg(a.count(imp::Level::Safe)));
+        it->setText(6, a.recalcFinals() ? QString::number(a.recalcFinals()) : QString());
+        it->setData(0, Qt::UserRole, static_cast<qulonglong>(k));
+    }
+    for (int c : {0, 1, 2, 3, 5, 6}) history_->resizeColumnToContents(c);
+    if (history_->topLevelItemCount() > 0) history_->setCurrentItem(history_->topLevelItem(0));
+}
+
+void MainWindow::showHistoryStep(QTreeWidgetItem* item) {
+    if (!item || !lastHistory_) return;
+    const imp::HistoryResult& h = lastHistory_->history;
+    size_t k = static_cast<size_t>(item->data(0, Qt::UserRole).toULongLong());
+    if (k >= h.steps.size()) return;
+    const imp::HistoryStep& s = h.steps[k];
+    const imp::Analysis& a = s.analysis;
+    const std::string lang = language() == Lang::Ru ? "ru" : "en";
+    QString html = "<p><b>" + qs(s.commit.subject).toHtmlEscaped() + "</b><br><span style=\"color: " +
+                   themeMuted().name() + ";\">" + qs(s.commit.date) + " · <code>" + qs(s.commit.shortId) + "</code> · " +
+                   qs(s.commit.author).toHtmlEscaped() + "</span></p><table cellspacing=\"0\" cellpadding=\"3\">";
+    std::vector<const imp::Change*> list;
+    for (const auto& c : a.changes) list.push_back(&c);
+    std::stable_sort(list.begin(), list.end(), [](const imp::Change* x, const imp::Change* y) { return x->level > y->level; });
+    for (const imp::Change* c : list) {
+        std::string obj = imp::changeObject(a, *c);
+        std::string key = d2d::startsWith(c->object, "file:") ? obj : a.label(c->object) + (c->column.empty() ? "" : "." + c->column);
+        html += "<tr><td><span style=\"color: " + levelColor(c->level).name() + "; font-weight: 600;\">" +
+                levelLabel(c->level) + "</span></td><td><a href=\"obj:" + qs(key).toHtmlEscaped() + "\"><code>" +
+                qs(obj).toHtmlEscaped() + "</code></a></td><td>" + codeHtml(imp::describeChange(*c, lang)) +
+                "</td><td><span style=\"color: " + themeMuted().name() + ";\"><code>" + qs(c->file).toHtmlEscaped() +
+                "</code></span></td></tr>";
+    }
+    for (const auto& b : a.broken) {
+        html += "<tr><td><span style=\"color: " + levelColor(imp::Level::Breaking).name() + "; font-weight: 600;\">" +
+                L("Broken link") + "</span></td><td colspan=\"3\">" + codeHtml(imp::brokenText(b, a, lang)) + "</td></tr>";
+    }
+    html += "</table>";
+    auto rec = imp::recalcByTable(a);
+    if (!rec.empty()) {
+        QStringList names;
+        for (const auto& t : rec) {
+            QString n = "<code>" + qs(a.label(t.table)).toHtmlEscaped() + "</code>";
+            if (t.allRows) n += " (" + L("all rows") + ")";
+            else if (!t.columns.empty()) {
+                QStringList cs;
+                for (const auto& c : t.columns) cs << qs(c).toHtmlEscaped();
+                n += " (" + cs.join(", ") + ")";
+            }
+            names << n;
+        }
+        html += "<p><b>" + L("Recalculated:") + "</b> " + names.join(", ") + "</p>";
+    }
+    // The life of the filtered object.
+    const QString filter = histFilter_->text().trimmed().toLower();
+    if (!filter.isEmpty()) {
+        for (const auto& kv : imp::historyTimeline(h)) {
+            if (!qs(kv.first).toLower().contains(filter)) continue;
+            html += "<p><b><code>" + qs(kv.first).toHtmlEscaped() + "</code></b><br>";
+            for (const auto& e : kv.second) {
+                const imp::HistoryStep& st = h.steps[e.step];
+                const imp::Change& c = st.analysis.changes[e.change];
+                html += "<span style=\"color: " + levelColor(c.level).name() + ";\">&#9679;</span> " + qs(st.commit.date) +
+                        " <code>" + qs(st.commit.shortId) + "</code> " + codeHtml(imp::describeChange(c, lang)) + "<br>";
+            }
+            html += "</p>";
+        }
+    }
+    histDetails_->setHtml(html);
+}
+
+void MainWindow::openHistoryReport() {
+    if (!lastHistory_ || !lastHistory_->ok) return;
+    imp::ReportOptions ro;
+    ro.lang = mdLang_->currentIndex() == 1 ? "ru" : "en";
+    ro.version = imp::kVersion;
+    QString folder = output_->text().trimmed();
+    if (folder.isEmpty()) folder = QDir::tempPath();
+    QDir().mkpath(folder);
+    QString file = QDir(QDir::fromNativeSeparators(folder)).filePath("history.html");
+    bool ok = d2d::writeTextFile(d2d::pathFromUtf8(us(file)), imp::renderHistoryHtml(lastHistory_->history, ro));
+    ok = ok && d2d::writeTextFile(d2d::pathFromUtf8(us(QDir(QDir::fromNativeSeparators(folder)).filePath("history.md"))),
+                                  imp::renderHistoryMarkdown(lastHistory_->history, ro));
+    ok = ok && d2d::writeTextFile(d2d::pathFromUtf8(us(QDir(QDir::fromNativeSeparators(folder)).filePath("history.json"))),
+                                  imp::renderHistoryJson(lastHistory_->history, ro));
+    if (!ok) {
+        QMessageBox::warning(this, "dag2impact", L("Cannot write the file:") + "\n" + QDir::toNativeSeparators(file));
+        return;
+    }
+    log(L("History written to %1").arg(QDir::toNativeSeparators(folder)));
+    QDesktopServices::openUrl(QUrl::fromLocalFile(file));
+}
+
 void MainWindow::renderReport() {
     if (!last_ || !last_->ok) return;
     imp::ReportOptions ro = last_->result.report;
@@ -1443,7 +1824,8 @@ int MainWindow::selfTest(const QString& output) {
     // Every view must have content; switch the language to check both translations.
     bool ok = changes_->topLevelItemCount() > 0 && radius_->topLevelItemCount() > 0 && diagram_->hasGraph() &&
               !report_->toPlainText().isEmpty() && !changeDetails_->toPlainText().isEmpty() &&
-              !out->result.written.empty();
+              !out->result.written.empty() &&
+              (out->result.analysis.recalc.empty() || recalc_->topLevelItemCount() > 0);
     const Lang was = language();
     setLanguage(was == Lang::Ru ? 0 : 1);
     ok = ok && changes_->topLevelItemCount() > 0 && !report_->toPlainText().isEmpty();
@@ -1466,8 +1848,8 @@ int MainWindow::screenshot(const QString& png) {
     QApplication::processEvents();
     bool ok = true;
     const QString base = png.endsWith(".png") ? png.left(png.size() - 4) : png;
-    const QString names[] = {base + ".png", base + "-radius.png", base + "-report.png"};
-    for (int tab = 0; tab < 3; ++tab) {
+    const QString names[] = {base + ".png", base + "-radius.png", base + "-recalc.png", base + "-report.png"};
+    for (int tab = 0; tab < 4; ++tab) {
         tabs_->setCurrentIndex(tab);
         QApplication::processEvents();
         if (tab == 1) {
@@ -1475,6 +1857,17 @@ int MainWindow::screenshot(const QString& png) {
             QApplication::processEvents();
         }
         ok = grab().save(names[tab]) && ok;
+    }
+    // The history of the repository, in the git mode.
+    if (srcKind_->currentIndex() == 1) {
+        imp::RunOptions opt;
+        opt.repo = us(QDir::fromNativeSeparators(repo_->text().trimmed()));
+        opt.lang = language() == Lang::Ru ? "ru" : "en";
+        onHistory(runHistoryAnalysis(opt, "HEAD", histMax_->value()));
+        if (history_->topLevelItemCount() > 1) history_->setCurrentItem(history_->topLevelItem(1));
+        tabs_->setCurrentIndex(4);
+        QApplication::processEvents();
+        ok = grab().save(base + "-history.png") && ok;
     }
     return ok ? 0 : 1;
 }

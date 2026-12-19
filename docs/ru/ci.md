@@ -92,8 +92,23 @@ PY
 `not_null_added`, `nullable_added`, `values_removed`, `values_added`,
 `order_by_changed`, `partition_by_changed`, `primary_key_changed`,
 `distributed_by_changed`, `unique_changed`, `check_changed`, `engine_changed`,
-`comment_changed`, `sql_logic_changed`, `sql_file_added`, `sql_file_removed`,
-`dag_added`, `dag_removed`, `dag_changed`, `schedule_changed`, `table_not_written`.
+`comment_changed`, `sql_logic_changed`, `column_logic_changed`, `rows_changed`,
+`param_changed`, `sql_file_added`, `sql_file_removed`, `dag_added`, `dag_removed`,
+`dag_changed`, `schedule_changed`, `table_not_written`.
+
+Массив `recalc` перечисляет колонки, значения которых изменятся: `table`,
+`column` (пусто и `all_rows: true`, если меняется набор строк), `hop`, `via`
+(из какой колонки пришло изменение), `expr`, `file`, `causes`. В `summary`
+есть `recalc_tables` и `recalc_finals`. Пример правила: требовать метку
+`backfill` в PR, если `recalc_finals > 0`.
+
+## История ветки в CI
+
+```
+dag2impact --repo . --history --base origin/main~50 --head origin/main -o history
+```
+
+Пишет `history.md`, `history.json` и `history.html`; подробнее в [history.md](history.md).
 
 ## Локально перед push
 

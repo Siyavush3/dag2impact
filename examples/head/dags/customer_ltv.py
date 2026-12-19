@@ -20,5 +20,7 @@ with DAG(
             FROM dm.orders AS o FINAL
             JOIN crm.customers AS c ON c.customer_id = o.customer_id
             GROUP BY o.customer_id, c.email
+            HAVING sum(o.net_amount - o.refund_amount) > {{ params.min_ltv }}
         """,
+        params={"min_ltv": 100},
     )

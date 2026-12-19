@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <deque>
 
+#include "columns.hpp"
 #include "data.hpp"
+#include "python.hpp"
 #include "sql.hpp"
 #include "textutil.hpp"
 #include "util.hpp"
@@ -55,6 +57,21 @@ int Analysis::affectedFinals() const {
     return n;
 }
 
+int Analysis::recalcTables() const {
+    std::set<std::string> t;
+    for (const auto& r : recalc) t.insert(r.table);
+    return static_cast<int>(t.size());
+}
+
+int Analysis::recalcFinals() const {
+    std::set<std::string> t;
+    for (const auto& r : recalc) {
+        const Entity* e = entity(r.table);
+        if (e && e->role == "final") t.insert(r.table);
+    }
+    return static_cast<int>(t.size());
+}
+
 int Analysis::affectedDags() const {
     int n = 0;
     for (const auto& i : impacted) {
@@ -97,6 +114,69 @@ std::string stem(const std::string& path) {
 }
 
 // Technical copies that pipelines create next to a table (x_tmp, x_tmp_local ...): the table itself.
+// Values that DAG code passes to SQL: top level constants (NAME = literal) and the
+// entries of params={...} dictionaries ("params.key"). name -> (value, line).
+std::map<std::string, std::pair<std::string, int>> pythonParams(const std::string& text) {
+    std::map<std::string, std::pair<std::string, int>> r;
+    auto lines = d2d::split(text, '\n');
+    for (size_t n = 0; n < lines.size(); ++n) {
+        const std::string& l = lines[n];
+        if (l.empty() || !(std::isalpha(static_cast<unsigned char>(l[0])) || l[0] == '_')) continue;
+        size_t eq = l.find('=');
+        if (eq == std::string::npos || eq + 1 >= l.size() || l[eq + 1] == '=') continue;
+        std::string name = trim(l.substr(0, eq));
+        if (name.empty() || name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos)
+            continue;
+        std::string value = trim(l.substr(eq + 1));
+        size_t hash = value.find("  #");
+        if (hash != std::string::npos) value = trim(value.substr(0, hash));
+        bool literal = !value.empty() && (std::isdigit(static_cast<unsigned char>(value[0])) || value[0] == '-' ||
+                                          value[0] == '"' || value[0] == '\'' || value[0] == '[' || value[0] == '(' ||
+                                          value[0] == '{' || value == "True" || value == "False" ||
+                                          startsWith(value, "timedelta(") || startsWith(value, "f\"") ||
+                                          startsWith(value, "f'"));
+        if (literal) r[name] = {value, static_cast<int>(n + 1)};
+    }
+    size_t pos = 0;
+    while ((pos = text.find("params", pos)) != std::string::npos) {
+        size_t i = pos + 6;
+        pos = i;
+        if (pos > 6 && (std::isalnum(static_cast<unsigned char>(text[pos - 7])) || text[pos - 7] == '_')) continue;
+        while (i < text.size() && (text[i] == ' ' || text[i] == '=' || text[i] == ':')) ++i;
+        if (i >= text.size() || text[i] != '{') continue;
+        int depth = 0;
+        size_t e = i;
+        for (; e < text.size(); ++e) {
+            if (text[e] == '{') ++depth;
+            else if (text[e] == '}' && --depth == 0) break;
+        }
+        std::string body = text.substr(i + 1, e > i ? e - i - 1 : 0);
+        int line0 = 1;
+        for (size_t k = 0; k < i; ++k) line0 += text[k] == '\n';
+        // 'key': value pairs at the top level.
+        int d = 0;
+        size_t start = 0;
+        for (size_t k = 0; k <= body.size(); ++k) {
+            char c = k < body.size() ? body[k] : ',';
+            if (c == '(' || c == '[' || c == '{') ++d;
+            else if (c == ')' || c == ']' || c == '}') --d;
+            if (c != ',' || d != 0) continue;
+            std::string item = trim(body.substr(start, k - start));
+            int line = line0;
+            for (size_t m = 0; m < start && m < body.size(); ++m) line += body[m] == '\n';
+            start = k + 1;
+            size_t colon = item.find(':');
+            if (colon == std::string::npos || item.size() < 3 || (item[0] != '"' && item[0] != '\'')) continue;
+            std::string key = trim(item.substr(0, colon));
+            key = key.substr(1, key.size() >= 2 ? key.size() - 2 : 0);
+            std::string value = d2d::replaceAll(trim(item.substr(colon + 1)), "\n", " ");
+            if (!key.empty()) r["params." + key] = {value, line + (item.empty() ? 0 : 0)};
+        }
+        pos = e;
+    }
+    return r;
+}
+
 std::string techBase(const std::string& key) {
     static const char* const suffixes[] = {"_tmp_local", "_temp_local", "_tmp_dist", "_tmp", "_temp", "_local",
                                            "_new",       "_old",        "_bak",     "_backup"};
@@ -382,6 +462,223 @@ Analysis analyze(const Snapshot& base, const Snapshot& head, const ImpactOptions
         return true;
     };
 
+    // 3a. Column logic of the queries that write tables, in both states.
+    struct Writes {
+        std::map<std::string, std::vector<WriteQuery>> byTarget;  // entity id -> queries
+        std::vector<WriteQuery> all;
+    };
+    auto pathOf = [](const std::string& fileLine) { return stripLine(fileLine); };
+    auto collectWrites = [&](const Snapshot& snap, const Schema& schema) {
+        Writes w;
+        auto add = [&](std::vector<WriteQuery> qs) {
+            for (auto& q : qs) {
+                q.target = tableEntity(q.target);
+                const dq::Table* t = schema.find(q.target.substr(4));
+                if (q.positional && t && q.columns.size() <= t->columns.size()) {
+                    for (size_t k = 0; k < q.columns.size(); ++k) q.columns[k].name = columnKey(t->columns[k].name);
+                }
+                auto mapIds = [&](std::vector<std::string>& v) {
+                    for (auto& x : v) x = tableEntity(x);
+                };
+                mapIds(q.sources);
+                mapIds(q.starFrom);
+                for (auto& c : q.columns) {
+                    for (auto& r : c.refs) mapIds(r.tables);
+                }
+                for (auto& r : q.rowRefs) mapIds(r.tables);
+                w.byTarget[q.target].push_back(q);
+                w.all.push_back(q);
+            }
+        };
+        for (const auto& f : snap.files) {
+            if (f.isSql) {
+                add(parseWrites(f.text, f.path));
+            } else if (isPythonPath(f.path) && d2d::looksLikePipelineCode(f.text)) {
+                d2d::PyOptions po;
+                po.path = f.path;
+                d2d::PyAnalysis pa = d2d::analyzePython(f.text, stem(f.path), po);
+                for (const auto& dag : pa.dags) {
+                    for (const auto& t : dag.tasks) {
+                        for (const auto& sql : t.sqlTexts) add(parseWrites(sql, f.path, t.line));
+                        for (const auto& sql : t.codeSql) add(parseWrites(sql, f.path, t.line));
+                    }
+                }
+            }
+        }
+        return w;
+    };
+    Writes bw = collectWrites(base, bschema), hw = collectWrites(head, hschema);
+    std::set<std::string> goneColumns;  // id.column of dropped or renamed columns
+    for (const auto& c : a.changes) {
+        if (c.kind == ChangeKind::ColumnDropped || c.kind == ChangeKind::ColumnRenamed)
+            goneColumns.insert(c.object + "." + toLower(c.column));
+    }
+    std::set<std::string> explainedFiles;  // SQL files whose logic change is told column by column
+    auto shorten = [](std::string s) {
+        if (s.size() > 300) s = s.substr(0, 297) + "...";
+        return s;
+    };
+    for (const auto& kv : hw.byTarget) {
+        auto bit = bw.byTarget.find(kv.first);
+        if (bit == bw.byTarget.end()) continue;
+        struct Col {
+            std::set<std::string> keys;
+            std::vector<std::string> exprs, resolved;
+            std::string file;
+        };
+        auto columnsOf = [](const std::vector<WriteQuery>& qs) {
+            std::map<std::string, Col> m;
+            for (const auto& q : qs) {
+                for (const auto& c : q.columns) {
+                    if (c.name.empty() || c.name[0] == '#') continue;
+                    Col& x = m[c.name];
+                    x.keys.insert(c.key);
+                    if (std::find(x.exprs.begin(), x.exprs.end(), c.expr) == x.exprs.end()) x.exprs.push_back(c.expr);
+                    if (std::find(x.resolved.begin(), x.resolved.end(), c.resolved) == x.resolved.end())
+                        x.resolved.push_back(c.resolved);
+                    if (x.file.empty()) x.file = q.file;
+                }
+            }
+            return m;
+        };
+        auto rowsOf = [](const std::vector<WriteQuery>& qs) {
+            std::set<std::string> k;
+            for (const auto& q : qs) k.insert(q.rowKey);
+            return d2d::join(std::vector<std::string>(k.begin(), k.end()), "|");
+        };
+        std::map<std::string, Col> bc = columnsOf(bit->second), hc = columnsOf(kv.second);
+        const dq::Table* bt = bschema.find(kv.first.substr(4));
+        const dq::Table* ht = hschema.find(kv.first.substr(4));
+        auto hasColumn = [](const dq::Table* t, const std::string& col) {
+            if (!t) return false;
+            for (const auto& c : t->columns) {
+                if (columnKey(c.name) == col) return true;
+            }
+            return false;
+        };
+        bool any = false;
+        auto push = [&](Change c) {
+            c.object = kv.first;
+            c.table = a.label(kv.first);
+            c.level = Level::Warning;
+            a.changes.push_back(c);
+            seed(kv.first, a.changes.size() - 1);
+            any = true;
+        };
+        std::set<std::string> names;
+        for (const auto& x : bc) names.insert(x.first);
+        for (const auto& x : hc) names.insert(x.first);
+        for (const auto& name : names) {
+            auto b = bc.find(name);
+            auto h = hc.find(name);
+            Change c;
+            c.kind = ChangeKind::ColumnLogicChanged;
+            c.column = name;
+            if (b != bc.end() && h != hc.end()) {
+                if (b->second.keys == h->second.keys) continue;
+                // What was written is the same: the change is in a CTE or a subquery.
+                bool same = b->second.exprs == h->second.exprs;
+                c.before = shorten(d2d::join(same ? b->second.resolved : b->second.exprs, " ; "));
+                c.after = shorten(d2d::join(same ? h->second.resolved : h->second.exprs, " ; "));
+                c.file = h->second.file;
+            } else if (b != bc.end()) {
+                if (goneColumns.count(kv.first + "." + name) || (ht && !hasColumn(ht, name))) continue;
+                c.before = shorten(d2d::join(b->second.exprs, " ; "));
+                c.note = "no longer filled: gets the default value";
+                c.file = kv.second.front().file;
+            } else {
+                if (!bt || !hasColumn(bt, name)) continue;  // a new column
+                c.after = shorten(d2d::join(h->second.exprs, " ; "));
+                c.note = "now filled: old rows keep the old values";
+                c.file = h->second.file;
+            }
+            push(c);
+        }
+        if (rowsOf(bit->second) != rowsOf(kv.second)) {
+            Change c;
+            c.kind = ChangeKind::RowSetChanged;
+            c.file = kv.second.front().file;
+            // The clauses that differ, as written.
+            const auto& bcl = bit->second.front().clauses;
+            const auto& hcl = kv.second.front().clauses;
+            std::set<std::string> clauseNames;
+            for (const auto& x : bcl) clauseNames.insert(x.first);
+            for (const auto& x : hcl) clauseNames.insert(x.first);
+            std::vector<std::string> before, after;
+            for (const auto& n : clauseNames) {
+                auto x = bcl.find(n);
+                auto y = hcl.find(n);
+                std::string bx = x == bcl.end() ? std::string() : x->second;
+                std::string hy = y == hcl.end() ? std::string() : y->second;
+                if (normalizeExpr(bx) == normalizeExpr(hy)) continue;
+                std::string up = n;
+                for (auto& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                if (!bx.empty()) before.push_back(up + " " + bx);
+                if (!hy.empty()) after.push_back(up + " " + hy);
+            }
+            if (before.empty() && after.empty()) c.note = "a subquery or a CTE takes other rows";
+            c.before = shorten(d2d::join(before, " ; "));
+            c.after = shorten(d2d::join(after, " ; "));
+            push(c);
+        }
+        if (any) {
+            for (const auto& q : bit->second) explainedFiles.insert(pathOf(q.file));
+            for (const auto& q : kv.second) explainedFiles.insert(pathOf(q.file));
+        }
+    }
+
+    // 3b. Constants and params of DAG code that changed.
+    std::vector<std::pair<size_t, std::string>> paramChanges;  // change index, parameter
+    for (const auto& p : paths) {
+        if (!isPythonPath(p)) continue;
+        const d2d::SourceFile* bf = base.find(p);
+        const d2d::SourceFile* hf = head.find(p);
+        if (!bf || !hf || bf->text == hf->text) continue;
+        auto bp = pythonParams(bf->text), hp = pythonParams(hf->text);
+        for (const auto& kv : hp) {
+            auto it = bp.find(kv.first);
+            if (it == bp.end() || it->second.first == kv.second.first) continue;
+            const std::string& name = kv.first;
+            std::string bare = startsWith(name, "params.") ? name.substr(7) : name;
+            // Used by SQL as a template parameter, or by the code of the file itself.
+            bool used = false;
+            for (const auto& q : hw.all) {
+                for (const auto& c : q.columns) {
+                    for (const auto& prm : c.params) used |= prm == name || prm == bare;
+                }
+                for (const auto& prm : q.rowParams) used |= prm == name || prm == bare;
+            }
+            if (!startsWith(name, "params.")) used |= findWord(hf->text, name, 3).size() > 1;
+            if (!used) continue;
+            Change c;
+            c.kind = ChangeKind::ParamChanged;
+            c.level = Level::Warning;
+            c.object = "file:" + p;
+            c.column = name;
+            c.before = shorten(it->second.first);
+            c.after = shorten(kv.second.first);
+            c.file = p + ":" + std::to_string(kv.second.second);
+            std::vector<std::string> users;  // DAGs of the file and the tables whose SQL uses it
+            std::set<std::string> userIds;
+            for (const auto& id : dagsUsing(p, false)) userIds.insert(id);
+            for (const auto& q : hw.all) {
+                bool hit = false;
+                for (const auto& c2 : q.columns) {
+                    for (const auto& prm : c2.params) hit |= prm == name || prm == bare;
+                }
+                for (const auto& prm : q.rowParams) hit |= prm == name || prm == bare;
+                if (hit) userIds.insert(q.target);
+            }
+            for (const auto& id : userIds) users.push_back(a.label(id));
+            c.table = d2d::join(users, ", ");
+            a.changes.push_back(c);
+            size_t idx = a.changes.size() - 1;
+            paramChanges.emplace_back(idx, name);
+            for (const auto& id : userIds) seed(id, idx);
+            explainedFiles.insert(p);
+        }
+    }
+
     std::set<std::string> changedDags;
     for (const auto& p : paths) {
         const d2d::SourceFile* bf = base.find(p);
@@ -392,6 +689,7 @@ Analysis analyze(const Snapshot& base, const Snapshot& head, const ImpactOptions
             std::string bfp = bf ? logicFingerprint(bf->text) : std::string();
             std::string hfp = hf ? logicFingerprint(hf->text) : std::string();
             if (bfp == hfp) continue;  // only DDL or formatting
+            if (bf && hf && explainedFiles.count(p)) continue;  // told column by column
             std::set<std::string> written = writtenBy(hf ? hf->text : bf->text);
             if (bf && hf) {
                 for (const auto& id : writtenBy(bf->text)) written.insert(id);
@@ -502,6 +800,10 @@ Analysis analyze(const Snapshot& base, const Snapshot& head, const ImpactOptions
             bool scheduleOnly = inB && inH && bd->second.schedule != hd->second.schedule && plus.empty() && minus.empty() &&
                                 d.note.empty() && dagCodeSameButSchedule(id);
             if (scheduleOnly) continue;
+            // The code change is already told: a column formula, the rows or a parameter.
+            bool told = plus.empty() && minus.empty() && d.note.empty() && !e.files.empty();
+            for (const auto& f : e.files) told = told && (!isPythonPath(f) || explainedFiles.count(f));
+            if (told) continue;
             a.changes.push_back(d);
             seed(id, a.changes.size() - 1);
         }
@@ -667,6 +969,114 @@ Analysis analyze(const Snapshot& base, const Snapshot& head, const ImpactOptions
         if (x.hop != y.hop) return x.hop < y.hop;
         return a.label(x.id) < a.label(y.id);
     });
+
+    // 7b. Recalculation: the column lineage of head, down from the changed columns and rows.
+    {
+        std::map<std::string, size_t> index;  // table \x1f column -> a.recalc
+        std::deque<size_t> queue;
+        auto addRec = [&](const std::string& table, const std::string& column, int hop, const std::string& via,
+                          const std::vector<size_t>& causes, const std::string& expr, const std::string& file) {
+            std::string key = table + "\x1f" + column;
+            auto it = index.find(key);
+            if (it != index.end()) {
+                Recalc& r = a.recalc[it->second];
+                for (size_t c : causes) {
+                    if (std::find(r.causes.begin(), r.causes.end(), c) == r.causes.end()) r.causes.push_back(c);
+                }
+                return;
+            }
+            Recalc r;
+            r.table = table;
+            r.column = column;
+            r.hop = hop;
+            r.via = via;
+            r.expr = shorten(expr);
+            r.file = file;
+            r.causes = causes;
+            a.recalc.push_back(r);
+            index[key] = a.recalc.size() - 1;
+            queue.push_back(a.recalc.size() - 1);
+        };
+        for (size_t i = 0; i < a.changes.size(); ++i) {
+            const Change& c = a.changes[i];
+            if (c.kind == ChangeKind::ColumnLogicChanged) addRec(c.object, c.column, 0, "", {i}, c.after, c.file);
+            else if (c.kind == ChangeKind::RowSetChanged) addRec(c.object, "", 0, "", {i}, c.after, c.file);
+        }
+        for (const auto& pc : paramChanges) {
+            std::string bare = startsWith(pc.second, "params.") ? pc.second.substr(7) : pc.second;
+            auto uses = [&](const std::vector<std::string>& params) {
+                for (const auto& prm : params) {
+                    if (prm == pc.second || prm == bare) return true;
+                }
+                return false;
+            };
+            for (const auto& q : hw.all) {
+                if (uses(q.rowParams)) {
+                    // The clauses that use the parameter, as written.
+                    std::vector<std::string> where;
+                    for (const auto& cl : q.clauses) {
+                        if (cl.second.find(bare) == std::string::npos) continue;
+                        std::string up = cl.first;
+                        for (auto& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                        where.push_back(up + " " + cl.second);
+                    }
+                    addRec(q.target, "", 0, "", {pc.first}, d2d::join(where, " ; "), q.file);
+                }
+                for (const auto& col : q.columns) {
+                    if (uses(col.params)) addRec(q.target, col.name, 0, "", {pc.first}, col.expr, q.file);
+                }
+            }
+        }
+        auto has = [](const std::vector<std::string>& v, const std::string& x) {
+            return std::find(v.begin(), v.end(), x) != v.end();
+        };
+        auto headHasColumn = [&](const std::string& id, const std::string& col) {
+            const dq::Table* t = hschema.find(id.substr(4));
+            if (!t) return true;  // unknown: assume yes
+            for (const auto& c : t->columns) {
+                if (columnKey(c.name) == col) return true;
+            }
+            return false;
+        };
+        auto refHits = [&](const ColumnRef& ref, const std::string& table, const std::string& column) {
+            if (!has(ref.tables, table)) return false;
+            if (ref.column != column && ref.column != "*") return false;
+            return ref.tables.size() == 1 || headHasColumn(table, column);
+        };
+        while (!queue.empty()) {
+            Recalc r = a.recalc[queue.front()];
+            queue.pop_front();
+            if (opt.maxDepth > 0 && r.hop >= opt.maxDepth) continue;
+            std::string via = a.label(r.table) + "." + (r.column.empty() ? "*" : r.column);
+            for (const auto& q : hw.all) {
+                if (q.target == r.table || (!has(q.sources, r.table) && !has(q.starFrom, r.table))) continue;
+                if (r.column.empty()) {
+                    addRec(q.target, "", r.hop + 1, via, r.causes, "", q.file);
+                    continue;
+                }
+                for (const auto& col : q.columns) {
+                    for (const auto& ref : col.refs) {
+                        if (refHits(ref, r.table, r.column)) {
+                            addRec(q.target, col.name, r.hop + 1, via, r.causes, col.expr, q.file);
+                            break;
+                        }
+                    }
+                }
+                for (const auto& ref : q.rowRefs) {
+                    if (refHits(ref, r.table, r.column)) {
+                        addRec(q.target, "", r.hop + 1, via, r.causes, "", q.file);
+                        break;
+                    }
+                }
+                if (has(q.starFrom, r.table)) addRec(q.target, r.column, r.hop + 1, via, r.causes, r.column, q.file);
+            }
+        }
+        std::stable_sort(a.recalc.begin(), a.recalc.end(), [&](const Recalc& x, const Recalc& y) {
+            if (x.hop != y.hop) return x.hop < y.hop;
+            if (x.table != y.table) return a.label(x.table) < a.label(y.table);
+            return x.column < y.column;
+        });
+    }
 
     // 8. Verdict.
     a.verdict = maxLevel(a.changes);

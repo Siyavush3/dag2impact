@@ -119,6 +119,69 @@ bool writeReports(const RunResult& res, const std::string& folder, std::vector<s
     return true;
 }
 
+void renderHistoryReports(const RunOptions& opt, HistoryRun& res) {
+    ReportOptions ro;
+    ro.lang = opt.lang;
+    ro.version = kVersion;
+    res.files.clear();
+    for (const auto& f : opt.formats) {
+        OutputFile o;
+        o.format = f;
+        if (f == "md") {
+            o.path = "history.md";
+            o.text = renderHistoryMarkdown(res.history, ro);
+        } else if (f == "json") {
+            o.path = "history.json";
+            o.text = renderHistoryJson(res.history, ro);
+        } else if (f == "html") {
+            o.path = "history.html";
+            o.text = renderHistoryHtml(res.history, ro);
+        } else {
+            continue;
+        }
+        res.files.push_back(std::move(o));
+    }
+}
+
+int runHistory(const RunOptions& opt, const std::string& range, int maxCommits, HistoryRun& res, std::string& error,
+               const LogFn& log, const HistoryProgress& progress) {
+    if (opt.repo.empty()) {
+        error = "the history needs a git repository (--repo)";
+        return kExitError;
+    }
+    HistoryOptions ho;
+    ho.repo = opt.repo;
+    ho.range = range;
+    ho.maxCommits = maxCommits;
+    ho.excludes = opt.excludes;
+    ho.impact = opt.impact;
+    if (!opt.ownersFile.empty()) {
+        if (!d2d::readTextFile(d2d::pathFromUtf8(opt.ownersFile), ho.impact.ownersText)) {
+            error = "cannot read " + opt.ownersFile;
+            return kExitError;
+        }
+        ho.impact.ownersPath = opt.ownersFile;
+    }
+    if (!analyzeHistory(ho, res.history, error, log, progress)) return kExitError;
+    RunOptions ro = opt;
+    if (opt.output == "-") {
+        std::string pick = "md";
+        for (const auto& f : opt.formats) {
+            if (opt.formats.size() == 1 && (f == "json" || f == "html")) pick = f;
+        }
+        ro.formats = {pick};
+    }
+    renderHistoryReports(ro, res);
+    if (opt.output == "-") {
+        res.stdoutText = res.files.empty() ? std::string() : res.files[0].text;
+        return kExitOk;
+    }
+    RunResult tmp;
+    tmp.files = res.files;
+    if (!writeReports(tmp, opt.output, res.written, error)) return kExitError;
+    return kExitOk;
+}
+
 int run(const RunOptions& opt, RunResult& res, std::string& error, const LogFn& log) {
     if (!analyzeRun(opt, res, error, log)) return kExitError;
     RunOptions ro = opt;

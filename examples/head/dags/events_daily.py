@@ -16,7 +16,7 @@ with DAG(
         conn_id="clickhouse",
         sql="""
             INSERT INTO mart.daily_events (event_date, event_type, events, users)
-            SELECT toDate(event_time), event_type, count(), uniqExact(user_id)
+            SELECT toDate(event_time), event_type, count(), uniq(user_id)
             FROM raw.events
             WHERE event_time >= today()
             GROUP BY toDate(event_time), event_type

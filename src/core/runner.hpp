@@ -59,6 +59,19 @@ void renderReports(const RunOptions& opt, RunResult& res);
 // Writes res.files into `folder`.
 bool writeReports(const RunResult& res, const std::string& folder, std::vector<std::string>& written, std::string& error);
 
+// The history of a branch (--history): every commit against its first parent.
+struct HistoryRun {
+    HistoryResult history;
+    std::vector<OutputFile> files;  // history.md, history.json, history.html
+    std::vector<std::string> written;
+    std::string stdoutText;
+};
+// range: a branch, tag or range (v1.0..main). Uses opt.repo, excludes, owners, impact,
+// formats (md, json, html), output and lang.
+int runHistory(const RunOptions& opt, const std::string& range, int maxCommits, HistoryRun& res, std::string& error,
+               const LogFn& log, const HistoryProgress& progress = nullptr);
+void renderHistoryReports(const RunOptions& opt, HistoryRun& res);
+
 // Everything: analyze, render, write (or print for "-"), and the exit code.
 int run(const RunOptions& opt, RunResult& res, std::string& error, const LogFn& log);
 

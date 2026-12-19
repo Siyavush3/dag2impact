@@ -47,6 +47,21 @@ struct GitRefs {
 };
 GitRefs listGitRefs(const std::string& repo);
 
+// A commit of a history, oldest first.
+struct GitCommit {
+    std::string id, shortId, parent;  // parent: the first parent, empty for the first commit
+    std::string author, date, subject;
+};
+// The commits of a branch, tag or range (main, v1.0..main), first parents only, oldest
+// first. maxCount 0: all.
+bool listGitCommits(const std::string& repo, const std::string& range, int maxCount, std::vector<GitCommit>& out,
+                    std::string& error);
+// The state of revision `to` made from a loaded state of an earlier commit: only the files
+// that changed are read (git diff-tree). prev.commit empty: the empty repository.
+// prev.root must be the repository root. changedPaths: the wanted files that changed.
+bool advanceGitRevision(const Snapshot& prev, const std::string& to, const std::vector<std::string>& excludes,
+                        Snapshot& out, std::vector<std::string>& changedPaths, std::string& error);
+
 // True if the folder is inside a git work tree.
 bool isGitRepo(const std::string& dir);
 

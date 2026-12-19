@@ -52,6 +52,9 @@ const char* kindCode(ChangeKind k) {
         case ChangeKind::DagChanged: return "dag_changed";
         case ChangeKind::ScheduleChanged: return "schedule_changed";
         case ChangeKind::TableNoLongerWritten: return "table_not_written";
+        case ChangeKind::ColumnLogicChanged: return "column_logic_changed";
+        case ChangeKind::RowSetChanged: return "rows_changed";
+        case ChangeKind::ParamChanged: return "param_changed";
     }
     return "change";
 }
@@ -137,6 +140,16 @@ Level ownLevel(const Analysis& a, const Impacted& im) {
     return any ? l : im.level;
 }
 
+std::string changeObject(const Analysis& a, const Change& c) {
+    if (!startsWith(c.object, "file:")) return a.label(c.object);
+    if (c.kind == ChangeKind::ParamChanged) {
+        std::string p = c.object.substr(5);
+        size_t slash = p.rfind('/');
+        return slash == std::string::npos ? p : p.substr(slash + 1);
+    }
+    return "SQL";
+}
+
 std::string roleText(const std::string& role, const std::string& lang) {
     if (role == "source") return T(lang, "source", "источник");
     if (role == "final") return T(lang, "final", "витрина");
@@ -198,6 +211,9 @@ std::string explain(const std::string& note, const std::string& lang) {
         {"runs less often: downstream data gets older", "запускается реже: данные ниже по графу устаревают"},
         {"runs more often", "запускается чаще"},
         {"writes tables that already exist", "пишет в таблицы, которые уже есть"},
+        {"no longer filled: gets the default value", "больше не заполняется: будет значение по умолчанию"},
+        {"now filled: old rows keep the old values", "теперь заполняется: у старых строк останутся старые значения"},
+        {"a subquery or a CTE takes other rows", "подзапрос или CTE берёт другие строки"},
     };
     for (const auto& p : phrases) {
         if (note == p.first) return p.second;
@@ -259,6 +275,17 @@ std::string describeChange(const Change& c, const std::string& lang) {
         case ChangeKind::TableNoLongerWritten:
             return T(lang, "no longer written by the pipelines", "пайплайны больше не пишут в таблицу") +
                    (c.before.empty() ? std::string() : T(lang, " (was: ", " (раньше: ") + c.before + ")");
+        case ChangeKind::ColumnLogicChanged:
+            if (c.after.empty()) return col + T(lang, " is no longer filled (was ", " больше не заполняется (было ") + q(c.before) + ")";
+            if (c.before.empty()) return col + T(lang, " is now filled: ", " теперь заполняется: ") + q(c.after);
+            return col + T(lang, ": formula ", ": формула ") + q(c.before) + " → " + q(c.after);
+        case ChangeKind::RowSetChanged:
+            if (c.before.empty() && c.after.empty()) return T(lang, "other rows are taken", "берутся другие строки");
+            return T(lang, "rows: ", "строки: ") + (c.before.empty() ? std::string("—") : q(c.before)) + " → " +
+                   (c.after.empty() ? std::string("—") : q(c.after));
+        case ChangeKind::ParamChanged:
+            return T(lang, "parameter ", "параметр ") + col + ": " + q(c.before) + " → " + q(c.after) +
+                   (c.table.empty() ? std::string() : T(lang, ", used by ", ", используют: ") + c.table);
     }
     return {};
 }
@@ -342,6 +369,31 @@ std::string verdictTitle(const Analysis& a, const std::string& lang) {
 
 }  // namespace
 
+std::vector<RecalcTable> recalcByTable(const Analysis& a) {
+    std::vector<RecalcTable> r;
+    std::map<std::string, size_t> at;
+    for (const auto& x : a.recalc) {
+        auto it = at.find(x.table);
+        if (it == at.end()) {
+            RecalcTable t;
+            t.table = x.table;
+            t.hop = x.hop;
+            const Entity* e = a.entity(x.table);
+            t.final = e && e->role == "final";
+            at[x.table] = r.size();
+            r.push_back(t);
+            it = at.find(x.table);
+        }
+        RecalcTable& t = r[it->second];
+        t.hop = std::min(t.hop, x.hop);
+        if (x.column.empty()) t.allRows = true;
+        else if (std::find(t.columns.begin(), t.columns.end(), x.column) == t.columns.end()) t.columns.push_back(x.column);
+        if (!x.via.empty() && std::find(t.via.begin(), t.via.end(), x.via) == t.via.end()) t.via.push_back(x.via);
+        t.items.push_back(&x);
+    }
+    return r;
+}
+
 std::string renderMarkdown(const Analysis& a, const ReportOptions& opt) {
     const std::string& L = opt.lang;
     std::ostringstream o;
@@ -372,7 +424,9 @@ std::string renderMarkdown(const Analysis& a, const ReportOptions& opt) {
         o << "| | " << T(L, "Object", "Объект") << " | " << T(L, "Change", "Изменение") << " | " << T(L, "Where", "Где")
           << " |\n|---|---|---|---|\n";
         for (const Change* c : list) {
-            std::string obj = startsWith(c->object, "file:") ? std::string("SQL") : q(a.label(c->object));
+            std::string obj = startsWith(c->object, "file:") && c->kind != ChangeKind::ParamChanged
+                                  ? std::string("SQL")
+                                  : q(changeObject(a, *c));
             if (startsWith(c->object, "dag:")) obj = "DAG " + obj;
             std::string what = describeChange(*c, L);
             if (!c->note.empty()) what += " — " + explain(c->note, L);
@@ -433,6 +487,47 @@ std::string renderMarkdown(const Analysis& a, const ReportOptions& opt) {
         o << "\n";
     }
 
+    // Recalculation
+    auto rec = recalcByTable(a);
+    if (!rec.empty()) {
+        o << "### \xF0\x9F\x94\x81 " << T(L, "Will recalculate", "Пересчитается") << "\n\n";
+        o << T(L, "Values of these columns will differ from what the tables hold now.",
+               "Значения этих колонок будут отличаться от того, что сейчас лежит в таблицах.")
+          << "\n\n";
+        o << "| " << T(L, "Hop", "Шаг") << " | " << T(L, "Table", "Таблица") << " | " << T(L, "Columns", "Колонки") << " | "
+          << T(L, "From", "Из") << " |\n|:-:|---|---|---|\n";
+        size_t shown = 0;
+        for (const auto& t : rec) {
+            if (++shown > static_cast<size_t>(opt.maxTree)) {
+                o << "| | … | | |\n";
+                break;
+            }
+            std::vector<std::string> cols;
+            if (t.allRows) cols.push_back(T(L, "all rows", "все строки"));
+            for (size_t i = 0; i < t.columns.size() && i < 12; ++i) cols.push_back(q(t.columns[i]));
+            if (t.columns.size() > 12) cols.push_back("…");
+            std::vector<std::string> via;
+            for (size_t i = 0; i < t.via.size() && i < 4; ++i) via.push_back(q(t.via[i]));
+            if (t.via.size() > 4) via.push_back("…");
+            std::string name = q(a.label(t.table));
+            if (t.final) name += " **" + roleText("final", L) + "**";
+            o << "| " << t.hop << " | " << md(name) << " | " << md(join(cols, ", ")) << " | "
+              << (t.hop == 0 ? T(L, "changed", "изменено") : md(join(via, ", "))) << " |\n";
+        }
+        o << "\n";
+        std::vector<std::string> finals;
+        for (const auto& t : rec) {
+            if (t.final) finals.push_back(q(a.label(t.table)));
+        }
+        if (!finals.empty())
+            o << "> " << T(L, "Final marts ", "Витрины ") << join(finals, ", ")
+              << T(L, " will show other numbers from the next run. Rebuild the history (backfill) for the period that "
+                      "reports need, or tell the people who read them.",
+                   " начнут показывать другие цифры со следующего запуска. Пересчитайте историю (backfill) за нужный "
+                   "отчётам период или предупредите тех, кто их читает.")
+              << "\n\n";
+    }
+
     if (!a.reviewers.empty()) {
         o << "### " << T(L, "Who to ask for review", "Кого позвать на ревью") << "\n\n";
         for (const auto& r : a.reviewers) {
@@ -460,7 +555,8 @@ std::string renderJsonReport(const Analysis& a, const ReportOptions& opt) {
     o << "  \"summary\": {\"breaking\": " << a.count(Level::Breaking) << ", \"warning\": " << a.count(Level::Warning)
       << ", \"safe\": " << a.count(Level::Safe) << ", \"broken_links\": " << a.broken.size()
       << ", \"impacted_tables\": " << tables << ", \"impacted_finals\": " << a.affectedFinals()
-      << ", \"impacted_dags\": " << a.affectedDags() << ", \"changed_files\": " << a.changedFiles.size() << "},\n";
+      << ", \"impacted_dags\": " << a.affectedDags() << ", \"recalc_tables\": " << a.recalcTables()
+      << ", \"recalc_finals\": " << a.recalcFinals() << ", \"changed_files\": " << a.changedFiles.size() << "},\n";
     o << "  \"changes\": [";
     for (size_t i = 0; i < a.changes.size(); ++i) {
         const Change& c = a.changes[i];
@@ -490,7 +586,17 @@ std::string renderJsonReport(const Analysis& a, const ReportOptions& opt) {
           << ", \"level\": " << jstr(levelName(im.level)) << ", \"causes\": " << jlist(im.causes)
           << ", \"owners\": " << jlist(ow == a.ownersOf.end() ? std::vector<std::string>() : ow->second) << "}";
     }
-    o << (a.impacted.empty() ? "" : "\n  ") << "],\n  \"reviewers\": [";
+    o << (a.impacted.empty() ? "" : "\n  ") << "],\n  \"recalc\": [";
+    for (size_t i = 0; i < a.recalc.size(); ++i) {
+        const Recalc& r = a.recalc[i];
+        std::vector<std::string> causes;
+        for (size_t c : r.causes) causes.push_back(describeChange(a.changes[c], opt.lang));
+        o << (i ? "," : "") << "\n    {\"table\": " << jstr(r.table) << ", \"name\": " << jstr(a.label(r.table))
+          << ", \"column\": " << jstr(r.column) << ", \"all_rows\": " << (r.column.empty() ? "true" : "false")
+          << ", \"hop\": " << r.hop << ", \"via\": " << jstr(r.via) << ", \"expr\": " << jstr(r.expr)
+          << ", \"file\": " << jstr(r.file) << ", \"causes\": " << jlist(causes) << "}";
+    }
+    o << (a.recalc.empty() ? "" : "\n  ") << "],\n  \"reviewers\": [";
     for (size_t i = 0; i < a.reviewers.size(); ++i) {
         o << (i ? ", " : "") << "{\"owner\": " << jstr(a.reviewers[i].owner) << ", \"reasons\": " << jlist(a.reviewers[i].reasons)
           << "}";
@@ -723,7 +829,7 @@ std::string renderHtml(const Analysis& a, const ReportOptions& opt, const std::s
         for (const auto& c : a.changes) list.push_back(&c);
         std::stable_sort(list.begin(), list.end(), [](const Change* x, const Change* y) { return x->level > y->level; });
         for (const Change* c : list) {
-            std::string obj = startsWith(c->object, "file:") ? std::string("SQL") : a.label(c->object);
+            std::string obj = changeObject(a, *c);
             o << "<tr><td class=\"cell\">" << levelBadge(c->level, L) << "</td><td class=\"cell\"><code>" << esc(obj)
               << "</code>" << (startsWith(c->object, "dag:") ? " " + badge("dag", "DAG") : std::string()) << "</td><td class=\"cell\">"
               << codeHtml(describeChange(*c, L));
@@ -751,6 +857,27 @@ std::string renderHtml(const Analysis& a, const ReportOptions& opt, const std::s
         o << "</table>\n";
     }
 
+    auto rec = recalcByTable(a);
+    if (!rec.empty()) {
+        o << "<h2>" << T(L, "Will recalculate", "Пересчитается") << "</h2>\n<p class=\"why\">"
+          << T(L, "Values of these columns will differ from what the tables hold now.",
+               "Значения этих колонок будут отличаться от того, что сейчас лежит в таблицах.")
+          << "</p>\n<table width=\"100%\" cellspacing=\"0\"><tr><th>" << T(L, "Hop", "Шаг") << "</th><th>"
+          << T(L, "Table", "Таблица") << "</th><th>" << T(L, "Columns", "Колонки") << "</th><th>" << T(L, "From", "Из")
+          << "</th></tr>\n";
+        for (const auto& t : rec) {
+            std::string cols = t.allRows ? "<b>" + esc(T(L, "all rows", "все строки")) + "</b>" : std::string();
+            for (const auto& c : t.columns) cols += (cols.empty() ? "" : ", ") + std::string("<code>") + esc(c) + "</code>";
+            std::string via;
+            for (const auto& v : t.via) via += (via.empty() ? "" : ", ") + std::string("<code>") + esc(v) + "</code>";
+            o << "<tr><td class=\"cell\">" << t.hop << "</td><td class=\"cell\"><code>" << esc(a.label(t.table)) << "</code>"
+              << (t.final ? " " + badge("r-final", roleText("final", L)) : std::string()) << "</td><td class=\"cell\">" << cols
+              << "</td><td class=\"cell\"><span class=\"why\">"
+              << (t.hop == 0 ? esc(T(L, "changed", "изменено")) : via) << "</span></td></tr>\n";
+        }
+        o << "</table>\n";
+    }
+
     if (!a.reviewers.empty()) {
         o << "<h2>" << T(L, "Who to ask for review", "Кого позвать на ревью") << "</h2>\n<table cellspacing=\"0\">";
         for (const auto& r : a.reviewers) {
@@ -763,6 +890,251 @@ std::string renderHtml(const Analysis& a, const ReportOptions& opt, const std::s
         o << "<h2>" << T(L, "Notes", "Замечания") << "</h2>\n<p class=\"why\">";
         for (size_t i = 0; i < a.warnings.size() && i < 30; ++i) o << esc(a.warnings[i]) << "<br>";
         o << "</p>\n";
+    }
+    o << "</body>\n</html>\n";
+    return o.str();
+}
+
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string stepLevelEmoji(const HistoryStep& s) {
+    if (!s.analyzed || s.analysis.changes.empty()) return "\xE2\x9A\xAA";  // white circle
+    return levelEmoji(s.analysis.verdict);
+}
+
+std::vector<const HistoryStep*> stepsWithChanges(const HistoryResult& h) {
+    std::vector<const HistoryStep*> r;
+    for (auto it = h.steps.rbegin(); it != h.steps.rend(); ++it) {
+        if (it->analyzed && !it->analysis.changes.empty()) r.push_back(&*it);
+    }
+    return r;
+}
+
+std::string objectText(const Analysis& a, const Change& c) {
+    if (startsWith(c.object, "dag:")) return "DAG " + a.label(c.object);
+    if (startsWith(c.object, "file:")) return changeObject(a, c);
+    return a.label(c.object);
+}
+
+}  // namespace
+
+std::string renderHistoryMarkdown(const HistoryResult& h, const ReportOptions& opt) {
+    const std::string& L = opt.lang;
+    std::ostringstream o;
+    auto steps = stepsWithChanges(h);
+    o << "## dag2impact: " << T(L, "history of ", "история ") << q(h.range) << "\n\n";
+    o << h.steps.size() << T(L, " commits, ", " коммитов, ") << steps.size()
+      << T(L, " with changes in contracts or data", " с изменениями контрактов или данных") << " · "
+      << levelEmoji(Level::Breaking) << " " << h.count(Level::Breaking) << " · " << levelEmoji(Level::Warning) << " "
+      << h.count(Level::Warning) << " · " << levelEmoji(Level::Safe) << " " << h.count(Level::Safe) << "\n\n";
+    if (steps.empty()) {
+        o << T(L, "No changes in DDL, SQL or DAGs.", "Изменений DDL, SQL и DAG нет.") << "\n";
+        return o.str();
+    }
+    o << "| | " << T(L, "Date", "Дата") << " | " << T(L, "Commit", "Коммит") << " | " << T(L, "Author", "Автор") << " | "
+      << T(L, "Subject", "Описание") << " | " << levelEmoji(Level::Breaking) << " | " << levelEmoji(Level::Warning) << " | "
+      << levelEmoji(Level::Safe) << " | " << T(L, "Broken", "Битые") << " | " << T(L, "Recalc. marts", "Пересчёт витрин")
+      << " |\n|---|---|---|---|---|:-:|:-:|:-:|:-:|:-:|\n";
+    for (const HistoryStep* s : steps) {
+        const Analysis& a = s->analysis;
+        o << "| " << stepLevelEmoji(*s) << " | " << s->commit.date << " | " << q(s->commit.shortId) << " | "
+          << md(s->commit.author) << " | " << md(s->commit.subject) << " | " << a.count(Level::Breaking) << " | "
+          << a.count(Level::Warning) << " | " << a.count(Level::Safe) << " | " << a.broken.size() << " | "
+          << a.recalcFinals() << " |\n";
+    }
+    o << "\n### " << T(L, "Commits", "Коммиты") << "\n\n";
+    for (const HistoryStep* s : steps) {
+        const Analysis& a = s->analysis;
+        o << "#### " << stepLevelEmoji(*s) << " " << s->commit.date << " · " << q(s->commit.shortId) << " · "
+          << md(s->commit.subject) << " — " << md(s->commit.author) << "\n\n";
+        std::vector<const Change*> list;
+        for (const auto& c : a.changes) list.push_back(&c);
+        std::stable_sort(list.begin(), list.end(), [](const Change* x, const Change* y) { return x->level > y->level; });
+        size_t shown = 0;
+        for (const Change* c : list) {
+            if (++shown > 30) {
+                o << "- … (" << list.size() - 30 << ")\n";
+                break;
+            }
+            o << "- " << levelEmoji(c->level) << " " << q(objectText(a, *c)) << ": " << describeChange(*c, L);
+            if (!c->file.empty()) o << " · " << q(c->file);
+            o << "\n";
+        }
+        for (const auto& b : a.broken) o << "- \xE2\x9B\x94 " << brokenText(b, a, L) << "\n";
+        auto rec = recalcByTable(a);
+        if (!rec.empty()) {
+            std::vector<std::string> names;
+            for (const auto& t : rec) {
+                std::string n = q(a.label(t.table));
+                if (t.allRows) n += " (" + T(L, "all rows", "все строки") + ")";
+                else if (!t.columns.empty()) n += " (" + join(t.columns, ", ") + ")";
+                names.push_back(n);
+            }
+            o << "- \xF0\x9F\x94\x81 " << T(L, "Recalculated: ", "Пересчитается: ") << join(names, ", ") << "\n";
+        }
+        o << "\n";
+    }
+    auto timeline = historyTimeline(h);
+    if (!timeline.empty()) {
+        o << "### " << T(L, "History of tables, columns and DAGs", "История таблиц, колонок и DAG") << "\n\n<details><summary>"
+          << timeline.size() << T(L, " objects", " объектов") << "</summary>\n\n";
+        for (const auto& kv : timeline) {
+            o << "- " << q(kv.first) << ": ";
+            std::vector<std::string> ev;
+            for (const auto& e : kv.second) {
+                const HistoryStep& s = h.steps[e.step];
+                const Change& c = s.analysis.changes[e.change];
+                ev.push_back(s.commit.date + " " + q(s.commit.shortId) + " " + levelEmoji(c.level) + " " +
+                             describeChange(c, L));
+            }
+            o << join(ev, " → ") << "\n";
+        }
+        o << "\n</details>\n\n";
+    }
+    o << "<sub>dag2impact " << opt.version << " · "
+      << T(L, "static analysis, nothing was run", "статический анализ, ничего не запускалось") << "</sub>\n";
+    return o.str();
+}
+
+std::string renderHistoryJson(const HistoryResult& h, const ReportOptions& opt) {
+    std::ostringstream o;
+    auto steps = stepsWithChanges(h);
+    int analyzed = 0;
+    for (const auto& s : h.steps) analyzed += s.analyzed;
+    o << "{\n  \"tool\": \"dag2impact\",\n  \"version\": " << jstr(opt.version) << ",\n  \"range\": " << jstr(h.range)
+      << ",\n  \"summary\": {\"commits\": " << h.steps.size() << ", \"analyzed\": " << analyzed
+      << ", \"with_changes\": " << steps.size() << ", \"breaking\": " << h.count(Level::Breaking)
+      << ", \"warning\": " << h.count(Level::Warning) << ", \"safe\": " << h.count(Level::Safe) << "},\n  \"commits\": [";
+    for (size_t i = 0; i < h.steps.size(); ++i) {
+        const HistoryStep& s = h.steps[i];
+        const Analysis& a = s.analysis;
+        o << (i ? "," : "") << "\n    {\"id\": " << jstr(s.commit.id) << ", \"short\": " << jstr(s.commit.shortId)
+          << ", \"parent\": " << jstr(s.commit.parent) << ", \"date\": " << jstr(s.commit.date)
+          << ", \"author\": " << jstr(s.commit.author) << ", \"subject\": " << jstr(s.commit.subject)
+          << ", \"analyzed\": " << (s.analyzed ? "true" : "false")
+          << ", \"verdict\": " << jstr(a.changes.empty() ? "none" : levelName(a.verdict)) << ", \"files\": " << jlist(s.files)
+          << ",\n     \"changes\": [";
+        for (size_t k = 0; k < a.changes.size(); ++k) {
+            const Change& c = a.changes[k];
+            o << (k ? ", " : "") << "{\"level\": " << jstr(levelName(c.level)) << ", \"kind\": " << jstr(kindCode(c.kind))
+              << ", \"object\": " << jstr(c.object) << ", \"name\": " << jstr(objectText(a, c))
+              << ", \"column\": " << jstr(c.column) << ", \"before\": " << jstr(c.before) << ", \"after\": " << jstr(c.after)
+              << ", \"file\": " << jstr(c.file) << ", \"text\": " << jstr(describeChange(c, opt.lang)) << "}";
+        }
+        o << "],\n     \"broken_links\": [";
+        for (size_t k = 0; k < a.broken.size(); ++k) o << (k ? ", " : "") << jstr(brokenText(a.broken[k], a, opt.lang));
+        o << "],\n     \"recalc\": [";
+        for (size_t k = 0; k < a.recalc.size(); ++k) {
+            const Recalc& r = a.recalc[k];
+            o << (k ? ", " : "") << "{\"name\": " << jstr(a.label(r.table)) << ", \"column\": " << jstr(r.column)
+              << ", \"hop\": " << r.hop << "}";
+        }
+        o << "]}";
+    }
+    o << (h.steps.empty() ? "" : "\n  ") << "],\n  \"objects\": [";
+    auto timeline = historyTimeline(h);
+    for (size_t i = 0; i < timeline.size(); ++i) {
+        o << (i ? "," : "") << "\n    {\"name\": " << jstr(timeline[i].first) << ", \"events\": [";
+        for (size_t k = 0; k < timeline[i].second.size(); ++k) {
+            const auto& e = timeline[i].second[k];
+            const HistoryStep& s = h.steps[e.step];
+            const Change& c = s.analysis.changes[e.change];
+            o << (k ? ", " : "") << "{\"commit\": " << jstr(s.commit.shortId) << ", \"date\": " << jstr(s.commit.date)
+              << ", \"level\": " << jstr(levelName(c.level)) << ", \"kind\": " << jstr(kindCode(c.kind))
+              << ", \"text\": " << jstr(describeChange(c, opt.lang)) << "}";
+        }
+        o << "]}";
+    }
+    o << (timeline.empty() ? "" : "\n  ") << "]\n}\n";
+    return o.str();
+}
+
+std::string renderHistoryHtml(const HistoryResult& h, const ReportOptions& opt, const std::string& theme, bool full) {
+    const std::string& L = opt.lang;
+    std::ostringstream o;
+    o << "<!DOCTYPE html>\n<html lang=\"" << (ru(L) ? "ru" : "en") << "\">\n<head>\n<meta charset=\"utf-8\">\n"
+      << "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>dag2impact: "
+      << esc(h.range) << "</title>\n<style>\n"
+      << kBaseCss;
+    o << css(theme == "dark" ? kDark : kLight);
+    if (theme == "auto") o << "@media (prefers-color-scheme: dark) {\n" << css(kDark) << "}\n";
+    if (!full) o << "body { margin: 6px 12px; } h2 { margin-top: 16px; }\n";
+    o << "</style>\n</head>\n<body>\n";
+    auto steps = stepsWithChanges(h);
+    if (full) {
+        o << "<h1>dag2impact</h1>\n<p class=\"sub\">" << T(L, "History of ", "История ") << "<code>" << esc(h.range)
+          << "</code> · " << T(L, "static analysis, nothing was run", "статический анализ, ничего не запускалось")
+          << (opt.version.empty() ? "" : " · " + opt.version) << "</p>\n";
+    }
+    struct Stat {
+        int n;
+        std::string label;
+        const char* cls;
+    };
+    std::vector<Stat> stats = {{static_cast<int>(h.steps.size()), T(L, "commits", "коммитов"), ""},
+                               {static_cast<int>(steps.size()), T(L, "with changes", "с изменениями"), ""},
+                               {h.stepsWith(Level::Breaking), T(L, "breaking commits", "ломающих коммитов"), "n-breaking"},
+                               {h.count(Level::Breaking), levelText(Level::Breaking, L), "n-breaking"},
+                               {h.count(Level::Warning), levelText(Level::Warning, L), "n-warning"},
+                               {h.count(Level::Safe), levelText(Level::Safe, L), "n-safe"}};
+    o << "<table cellspacing=\"8\" style=\"margin: 6px 0 0 -8px;\"><tr>";
+    for (const auto& s : stats) {
+        o << "<td class=\"stat\"><div class=\"num " << s.cls << "\">" << s.n << "</div><div class=\"lbl\">" << esc(s.label)
+          << "</div></td>";
+    }
+    o << "</tr></table>\n";
+    if (steps.empty()) {
+        o << "<p>" << T(L, "No changes in DDL, SQL or DAGs.", "Изменений DDL, SQL и DAG нет.") << "</p>\n</body>\n</html>\n";
+        return o.str();
+    }
+    o << "<h2>" << T(L, "Commits", "Коммиты") << "</h2>\n";
+    for (const HistoryStep* s : steps) {
+        const Analysis& a = s->analysis;
+        o << "<p style=\"margin: 14px 0 4px 0;\">" << levelBadge(a.verdict, L) << " <b>" << esc(s->commit.subject)
+          << "</b><br><span class=\"why\">" << esc(s->commit.date) << " · <code>" << esc(s->commit.shortId) << "</code> · "
+          << esc(s->commit.author) << "</span></p>\n<table width=\"100%\" cellspacing=\"0\">";
+        std::vector<const Change*> list;
+        for (const auto& c : a.changes) list.push_back(&c);
+        std::stable_sort(list.begin(), list.end(), [](const Change* x, const Change* y) { return x->level > y->level; });
+        for (const Change* c : list) {
+            o << "<tr><td class=\"cell\" style=\"width: 90px;\">" << levelBadge(c->level, L) << "</td><td class=\"cell\"><code>"
+              << esc(objectText(a, *c)) << "</code></td><td class=\"cell\">" << codeHtml(describeChange(*c, L))
+              << "</td><td class=\"cell\"><span class=\"why\"><code>" << esc(c->file) << "</code></span></td></tr>\n";
+        }
+        for (const auto& b : a.broken)
+            o << "<tr><td class=\"cell\">" << levelBadge(Level::Breaking, L) << "</td><td class=\"cell broken\" colspan=\"3\">"
+              << codeHtml(brokenText(b, a, L)) << "</td></tr>\n";
+        auto rec = recalcByTable(a);
+        if (!rec.empty()) {
+            std::string names;
+            for (const auto& t : rec) {
+                names += (names.empty() ? "" : ", ") + std::string("<code>") + esc(a.label(t.table)) + "</code>";
+                if (t.final) names += " " + badge("r-final", roleText("final", L));
+            }
+            o << "<tr><td class=\"cell\"><span class=\"why\">" << T(L, "recalc", "пересчёт")
+              << "</span></td><td class=\"cell\" colspan=\"3\">" << names << "</td></tr>\n";
+        }
+        o << "</table>\n";
+    }
+    auto timeline = historyTimeline(h);
+    if (!timeline.empty()) {
+        o << "<h2>" << T(L, "History of tables, columns and DAGs", "История таблиц, колонок и DAG") << "</h2>\n"
+          << "<table width=\"100%\" cellspacing=\"0\">";
+        for (const auto& kv : timeline) {
+            o << "<tr><td class=\"cell\"><code>" << esc(kv.first) << "</code></td><td class=\"cell\">";
+            for (const auto& e : kv.second) {
+                const HistoryStep& s = h.steps[e.step];
+                const Change& c = s.analysis.changes[e.change];
+                o << levelBadge(c.level, L) << " <span class=\"why\">" << esc(s.commit.date) << " <code>"
+                  << esc(s.commit.shortId) << "</code></span> " << codeHtml(describeChange(c, L)) << "<br>";
+            }
+            o << "</td></tr>\n";
+        }
+        o << "</table>\n";
     }
     o << "</body>\n</html>\n";
     return o.str();

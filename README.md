@@ -5,7 +5,8 @@
 <p align="center">
 The blast radius of a pull request for data pipelines.<br>
 Compares two states of a repository and shows which DDL, SQL and DAG changes break contracts,<br>
-which tables, marts and DAGs are downstream, who should review, and whether CI should block the merge.<br>
+which numbers will be computed differently, which tables, marts and DAGs are downstream,<br>
+who should review, and whether CI should block the merge. Or walks the whole git history.<br>
 Offline. Nothing is run. A desktop app and a small command line tool.
 </p>
 
@@ -28,7 +29,7 @@ review is quick, and two days later a mart three hops away fails at 3 a.m.
 The reviewer could not see that the column was still read: the reader is in
 another DAG, in another folder.
 
-dag2impact reads the project before and after the change and answers four
+dag2impact reads the project before and after the change and answers five
 questions in one pull request comment:
 
 * **What changed in the contracts.** Every DDL change gets a level: dropped
@@ -39,17 +40,28 @@ questions in one pull request comment:
 * **What is downstream.** From each changed table or DAG the graph is
   followed down, hop by hop: intermediate tables, final marts, the DAGs that
   read them and their schedules.
+* **Which numbers will change.** Nothing breaks, but `amount - discount`
+  becomes `amount - discount - bonus`, a `WHERE` gets one more condition, or
+  a `params={"min_ltv": 100}` value changes. Each column of each `INSERT`,
+  `CREATE TABLE AS` and view is compared, CTEs and subqueries included, and
+  the column lineage is followed down: `dm.orders.net_amount` →
+  `mart.daily_revenue.revenue`. Final marts on that path need a backfill.
 * **What is already broken.** A dropped table that a DAG still reads, a column
   that a query still selects, an `Enum` value that the code still compares
   with. Each one with the file and the line.
 * **Who should look.** Owners come from `owners.yml` or `CODEOWNERS`.
+
+The same analysis runs over the **whole history** of a branch (`--history`):
+every commit against the one before it, a timeline of breaking changes, and
+the life of every table and column: when `amount` became `Decimal(12,2)`, and
+in which commit.
 
 ```
 ## 🔴 dag2impact: Breaking changes
 
 | 🔴 Breaking | 🟡 Warning | 🟢 Safe | Broken links | Tables affected | Final marts | DAG |
 |:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| 5 | 4 | 2 | 2 | 7 | 2 | 3 |
+| 5 | 6 | 2 | 2 | 8 | 3 | 3 |
 
 ### ⛔ Broken links
 - `raw.refunds` is dropped, but still read by DAG `load_orders`, `dm.orders`
@@ -61,16 +73,23 @@ questions in one pull request comment:
 - 🔴 `stg.orders` · intermediate · changed · @data-platform @data-engineering
 - 🟡 `dm.orders` · intermediate · changed · @data-engineering
   - 🟠 `mart.daily_revenue` · final · @finance-analytics @data-engineering
-- 🟡 `customer_ltv` · DAG · `0 4 * * 1` · changed · @data-engineering
-  - 🟠 `mart.customer_ltv` · final · @crm-analytics @data-engineering
+- 🟡 `load_orders` · DAG · `0 3 * * *` · changed · @data-engineering
+  - 🟠 `daily_revenue` · DAG · `@daily` · @data-engineering
 ...
+
+### 🔁 Will recalculate
+| Hop | Table | Columns | From |
+|:-:|---|---|---|
+| 0 | `dm.orders` | all rows | changed |
+| 0 | `mart.daily_events` **final** | `users` | changed |
+| 1 | `mart.daily_revenue` **final** | all rows | `dm.orders.*` |
 ```
 
 You get four outputs in `impact/`:
 
 | File | What it is | Use it in |
 |---|---|---|
-| `impact.md` | Verdict, changes table, broken links, blast radius tree, reviewers | a pull request comment |
+| `impact.md` | Verdict, changes table, broken links, blast radius tree, columns to recalculate, reviewers | a pull request comment |
 | `impact.json` | The same data for your own rules | a CI gate, a bot, a dashboard |
 | `impact.html` | A report with the graph, light or dark like the system | a browser, a wiki, an email |
 | `impact.drawio` | The blast radius as a diagram: changed nodes red, 1 hop orange, 2+ hops yellow, the rest grey | [draw.io](https://www.drawio.com/) |
@@ -83,6 +102,14 @@ You get four outputs in `impact/`:
 <tr>
 <td align="center">Blast radius: the tree and the graph</td>
 <td align="center">The report, dark theme</td>
+</tr>
+<tr>
+<td><img src="docs/images/app-en-recalc.png" alt="Recalculation"></td>
+<td><img src="docs/images/app-en-history.png" alt="History"></td>
+</tr>
+<tr>
+<td align="center">Recalculation: columns whose values change</td>
+<td align="center">History: every commit of a branch</td>
 </tr>
 </table>
 
@@ -126,9 +153,14 @@ in `PATH`.
 3. Press **Analyze** (F5).
 4. **Changes** lists every change with its level; select one to see why it has
    this level and what is downstream. **Blast radius** shows the tree and the
-   graph. **Report** is the same HTML as `impact.html`.
+   graph. **Recalculation** lists the columns whose values change, with the
+   formula and where it comes from. **Report** is the same HTML as `impact.html`.
 5. **Copy Markdown for the PR** puts the comment on the clipboard.
    **Open in draw.io** opens the diagram.
+6. In the git mode, **History** walks the commits of a branch: pick the branch
+   and how many commits, press **Analyze history**. Select a commit to see its
+   changes; type a table or a column in the filter to see only the commits
+   that touched it and its whole life.
 
 The interface is in English and Russian (**Language**), with light and dark
 themes (**Theme**). You can also right-click a git repository folder in Explorer
@@ -141,6 +173,8 @@ dag2impact --base ./old --head ./new -o impact/
 dag2impact --repo . --base origin/main --head HEAD -f md -o -
 dag2impact --repo . --base origin/main --fail-on breaking
 dag2impact --repo . --base main --head WORKTREE          # uncommitted changes too
+dag2impact --repo . --history --head main --max-commits 200
+dag2impact --repo . --history --base v1.0 --head main     # the commits after v1.0
 ```
 
 Try it on the examples in this repository:
@@ -163,6 +197,9 @@ dag2impact --repo DIR --base REV [--head REV] [options]
       --impact-only     draw.io: keep only the affected nodes on the pipeline pages
       --lang en|ru      language of the reports
       --fail-on LEVEL   breaking, warning or never (default)
+      --history         every commit of --head (default HEAD) against its parent;
+                        --base REV starts after REV. Writes history.md/json/html
+      --max-commits N   the latest N first-parent commits (default 50, 0 = all)
 ```
 
 Exit code: 0 no changes at the `--fail-on` level, 1 error, 2 bad arguments,
@@ -199,14 +236,14 @@ jobs:
 
 The job fails on breaking changes, and the comment says why. For your own
 rules, read `impact.json`: `verdict`, `summary`, `changes`, `broken_links`,
-`impacted` and `reviewers`.
+`impacted`, `recalc` and `reviewers`.
 
 ## Levels
 
 | Level | Changes |
 |---|---|
 | 🔴 Breaking | Table or column dropped or renamed. Narrower or incompatible type (`Int64` → `Int32`, `String` → `Int64`, `Decimal(18,2)` → `Decimal(12,2)`, `DateTime` → `Date`). `Enum` or `CHECK` values removed. `NOT NULL` added, `Nullable` removed. `ORDER BY`, `PARTITION BY`, `PRIMARY KEY`, `DISTRIBUTED BY` changed. Any broken link. |
-| 🟡 Warning | Wider type (`Int32` → `Int64`, `varchar(100)` → `varchar(255)`). Engine changed. `NOT NULL` column without `DEFAULT` added. DAG schedule changed. SQL logic changed without a schema change. Tasks added or removed. A table that is no longer written. |
+| 🟡 Warning | Wider type (`Int32` → `Int64`, `varchar(100)` → `varchar(255)`). Engine changed. `NOT NULL` column without `DEFAULT` added. DAG schedule changed. A column formula changed. Other rows are taken (`WHERE`, `JOIN`, `GROUP BY`, `DISTINCT`, `LIMIT`). A column is no longer filled. A DAG parameter or constant that the SQL uses changed. Other SQL logic changes. Tasks added or removed. A table that is no longer written. |
 | 🟢 Safe | New table. New nullable column or a column with `DEFAULT`. `Enum` value added. Comment changed. |
 
 Comments, whitespace and letter case are not logic changes: SQL is compared
@@ -220,7 +257,12 @@ is in [docs/ru/levels.md](docs/ru/levels.md) (in Russian).
   `SET / DROP NOT NULL`, `MODIFY ORDER BY`, `RENAME TO`, `RENAME TABLE`,
   `DROP TABLE`, `COMMENT ON`. The scripts are applied in file order, so the
   schema is the one after all migrations.
-- SQL files and SQL inside DAG code: which tables each statement reads and writes.
+- SQL files and SQL inside DAG code: which tables each statement reads and writes,
+  and for `INSERT ... SELECT`, `CREATE TABLE ... AS`, views and ClickHouse
+  materialized views, how each column is computed: CTEs and subqueries are
+  put in, table aliases do not matter.
+- Parameters: Jinja `{{ params.x }}` in SQL, `params={...}` and top level
+  constants of DAG code.
 - Airflow DAGs: tasks, dependencies, schedules, `ExternalTaskSensor`, datasets.
 
 ## Owners: owners.yml
@@ -246,6 +288,10 @@ owners of the changed files.
   variables at run time may be missing from it.
 - A column use is found by name in the code that reads the table. A column
   with a common name may give a false broken link; a `SELECT *` hides a real one.
+- Column lineage is built from the SELECT lists. A column passed through
+  `SELECT *`, a function that the tool cannot see into (UDF, macro) or SQL
+  built at run time may be missed; an unqualified column name in a join may
+  point to more than one table.
 - The tool does not know your data. A type change that is safe for your values
   is still reported by its type.
 
@@ -274,7 +320,7 @@ iscc /DAppVersion=0.1.0 /DArch=x64 /DSourceDir=%CD%\dist packaging\windows\dag2i
 ### Project layout
 
 ```
-src/core/          snapshots (folders, git), schema, diff, blast radius, reports, draw.io
+src/core/          snapshots (folders, git), schema, diff, column logic, blast radius, history, reports, draw.io
 src/cli/           command line tool
 src/gui/           desktop app (Qt Widgets)
 third_party/       the dag2drawio core (DAG and SQL analysis) and the ddl2dq DDL parser, unchanged

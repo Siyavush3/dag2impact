@@ -27,6 +27,7 @@ CI should block the merge. Nothing is run and nothing is sent anywhere.
 Usage:
   dag2impact --base DIR --head DIR [options]
   dag2impact --repo DIR --base REV [--head REV] [options]
+  dag2impact --repo DIR --history [--base REV] [--head REV] [options]
 
 States:
   --base DIR|REV           the state before the change: a folder, or with --repo a git
@@ -35,6 +36,13 @@ States:
                            WORKTREE means the files on disk with uncommitted changes
   --repo DIR               git repository: both states are read from it without checkout
   -x, --exclude PATTERN    skip paths that contain the text or match * ? (repeatable)
+
+History:
+      --history            every commit of a branch against the one before it: a timeline of
+                           contract and data changes, and the life of each table and column.
+                           --head is the branch (default HEAD); --base REV starts the range
+                           after REV (REV..HEAD). Writes history.md, history.json, history.html
+      --max-commits N      the latest N first-parent commits (default 50, 0 = all)
 
 Analysis:
   -m, --mode MODE          all (default), sql or dag: what the dependency graph is built from
@@ -68,6 +76,7 @@ Examples:
   dag2impact --base ./old --head ./new -o impact/
   dag2impact --repo . --base origin/main --head HEAD -f md -o -
   dag2impact --repo . --base origin/main --fail-on breaking
+  dag2impact --repo . --history --head main --max-commits 200
 
 Exit code: 0 no changes above --fail-on, 1 error, 2 bad arguments,
 3 changes at the --fail-on level were found.
@@ -118,7 +127,8 @@ int main(int argc, char** argv) {
 #endif
     imp::RunOptions opt;
     std::string base, head;
-    bool quiet = false, headGiven = false;
+    bool quiet = false, headGiven = false, history = false;
+    int maxCommits = 50;
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto value = [&](std::string& out) -> bool {
@@ -193,11 +203,46 @@ int main(int argc, char** argv) {
             if (v != "never" && (!imp::parseLevel(v, l) || l == imp::Level::Safe))
                 return fail("--fail-on needs breaking, warning or never");
             opt.failOn = v;
+        } else if (a == "--history") {
+            history = true;
+        } else if (a == "--max-commits") {
+            if (!value(v)) return fail("missing value for " + a);
+            try {
+                maxCommits = std::stoi(v);
+            } catch (...) {
+                return fail("--max-commits needs a number");
+            }
+            if (maxCommits < 0) return fail("--max-commits needs a number >= 0");
         } else if (a == "-q" || a == "--quiet") {
             quiet = true;
         } else {
             return fail("unknown argument: " + a);
         }
+    }
+    if (history) {
+        if (opt.repo.empty()) return fail("--history needs --repo");
+        std::string range = headGiven ? head : std::string("HEAD");
+        if (!base.empty()) range = base + ".." + range;
+        imp::HistoryRun hr;
+        std::string error;
+        auto log = [&](const std::string& m) {
+            if (!quiet) std::cerr << m << "\n";
+        };
+        if (imp::runHistory(opt, range, maxCommits, hr, error, log) != imp::kExitOk) {
+            std::cerr << "dag2impact: " << error << "\n";
+            return imp::kExitError;
+        }
+        if (opt.output == "-") {
+            std::cout << hr.stdoutText;
+            std::cout.flush();
+        } else if (!quiet) {
+            const auto& h = hr.history;
+            std::cerr << range << ": " << h.steps.size() << " commits, " << h.stepsWith(imp::Level::Breaking)
+                      << " with breaking changes (" << h.count(imp::Level::Breaking) << " breaking, "
+                      << h.count(imp::Level::Warning) << " warnings, " << h.count(imp::Level::Safe) << " safe)\n";
+            std::cerr << "Written to " << opt.output << ": " << hr.written.size() << " files\n";
+        }
+        return imp::kExitOk;
     }
     if (base.empty()) return fail("--base is needed");
     if (opt.repo.empty()) {

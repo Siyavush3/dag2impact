@@ -4,6 +4,30 @@ All notable changes to this project are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Column logic. For every `INSERT ... SELECT`, `CREATE TABLE ... AS` and view
+  the expression of each column and the set of rows are compared, CTEs and
+  subqueries put in. New warnings: `column_logic_changed` (a formula changed,
+  a column is no longer or now filled), `rows_changed` (`WHERE`, `JOIN`,
+  `GROUP BY`, `HAVING`, `DISTINCT`, `LIMIT`) and `param_changed` (a DAG
+  parameter or constant that the SQL uses).
+- Recalculation: the column lineage of the head is followed downstream from
+  each changed column, row set or parameter. Section "Will recalculate" in
+  Markdown and HTML, `recalc` in JSON, final marts that need a backfill.
+- `--history`: every first-parent commit of a branch against its parent, with
+  `--max-commits N` and `--base REV` to start after a revision. Writes
+  `history.md`, `history.json` and `history.html`: commits, their changes and
+  the life of every table, column, DAG and parameter.
+- App: Recalculation and History tabs, a "marts to recalc." card.
+
+### Fixed
+
+- Git revisions were not read on Linux and macOS: `git for-each-ref
+  --format=%(refname)` is now quoted for `sh`.
+
 ## [0.1.0] - 2026-12-18
 
 First release.

@@ -65,6 +65,64 @@ std::string firstLine(const std::string& s) {
 
 std::string git(const std::string& repo) { return "git -C " + shellQuote(repo) + " "; }
 
+// A revision or a range is a name for git, never an option or shell text.
+bool safeRevision(const std::string& rev) {
+    if (rev.empty() || rev[0] == '-') return false;
+    for (char ch : rev) {
+        unsigned char u = static_cast<unsigned char>(ch);
+        if (!(std::isalnum(u) || u >= 0x80 || std::string("._/@{}~^+-:").find(ch) != std::string::npos)) return false;
+    }
+    return true;
+}
+
+bool skippedPath(const std::string& path) {
+    auto parts = d2d::split(path, '/');
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        if (skippedDirs().count(toLower(parts[i]))) return true;
+    }
+    return false;
+}
+
+// Reads blobs (id, path) with one git cat-file call and adds them to `out` under `virtualRoot`.
+bool readBlobs(const std::string& top, const std::vector<std::pair<std::string, std::string>>& blobs, const std::string& tag,
+               const fs::path& virtualRoot, Snapshot& out, std::string& error) {
+    if (blobs.empty()) return true;
+    std::error_code ec;
+    fs::path list = fs::temp_directory_path(ec) / ("dag2impact-" + tag + "-" +
+                                                    std::to_string(reinterpret_cast<uintptr_t>(&out) % 100000) + ".txt");
+    {
+        std::ofstream f(list, std::ios::binary);
+        for (const auto& b : blobs) f << b.first << "\n";
+        if (!f) {
+            error = "cannot write a temporary file";
+            return false;
+        }
+    }
+    std::string data;
+    int rc = 0;
+    bool ok = runCommand(git(top) + "cat-file --batch < " + shellQuote(pathToUtf8(list)), data, rc);
+    fs::remove(list, ec);
+    if (!ok || rc != 0) {
+        error = "git cat-file failed";
+        return false;
+    }
+    size_t pos = 0;
+    for (const auto& b : blobs) {
+        size_t nl = data.find('\n', pos);
+        if (nl == std::string::npos) break;
+        auto head = d2d::split(data.substr(pos, nl - pos), ' ');
+        pos = nl + 1;
+        if (head.size() < 3 || head[1] != "blob") continue;  // "<id> missing"
+        size_t size = static_cast<size_t>(std::stoull(head[2]));
+        if (pos + size > data.size()) break;
+        std::string text = data.substr(pos, size);
+        pos += size + 1;
+        if (size > kMaxFile) continue;
+        addFile(out, b.second, pathToUtf8(virtualRoot / pathFromUtf8(b.second)), std::move(text));
+    }
+    return true;
+}
+
 }  // namespace
 
 const d2d::SourceFile* Snapshot::find(const std::string& path) const {
@@ -195,13 +253,7 @@ bool loadGitRevision(const std::string& repo, const std::string& rev0, const std
         return true;
     }
     out.root = top;
-    // A revision is a name for git, never an option or shell text.
-    bool safe = rev[0] != '-';
-    for (char ch : rev) {
-        unsigned char u = static_cast<unsigned char>(ch);
-        safe = safe && (std::isalnum(u) || u >= 0x80 || std::string("._/@{}~^+-:").find(ch) != std::string::npos);
-    }
-    if (!safe) {
+    if (!safeRevision(rev)) {
         error = "not a valid revision: " + rev;
         return false;
     }
@@ -230,49 +282,14 @@ bool loadGitRevision(const std::string& repo, const std::string& rev0, const std
         auto meta = d2d::split(entry.substr(0, tab), ' ');
         std::string path = entry.substr(tab + 1);
         if (meta.size() < 3 || meta[1] != "blob" || path.find('\n') != std::string::npos) continue;
-        bool skip = false;
-        auto parts = d2d::split(path, '/');
-        for (size_t i = 0; i + 1 < parts.size(); ++i) {
-            if (skippedDirs().count(toLower(parts[i]))) skip = true;
-        }
-        if (skip || !wanted(path, excludes)) continue;
+        if (skippedPath(path) || !wanted(path, excludes)) continue;
         blobs.emplace_back(meta[2], path);
     }
-    if (blobs.empty()) return true;
-
-    // One git cat-file call for all files: the ids go through a temporary file.
     std::error_code ec;
-    fs::path list = fs::temp_directory_path(ec) / ("dag2impact-" + out.commit.substr(0, 12) + "-" +
-                                                    std::to_string(reinterpret_cast<uintptr_t>(&out) % 100000) + ".txt");
-    {
-        std::ofstream f(list, std::ios::binary);
-        for (const auto& b : blobs) f << b.first << "\n";
-        if (!f) {
-            error = "cannot write a temporary file";
-            return false;
-        }
-    }
-    std::string data;
-    bool ok = runCommand(git(top) + "cat-file --batch < " + shellQuote(pathToUtf8(list)), data, rc);
-    fs::remove(list, ec);
-    if (!ok || rc != 0) {
-        error = "git cat-file failed for " + rev;
-        return false;
-    }
     fs::path virtualRoot = fs::temp_directory_path(ec) / ("dag2impact-rev-" + out.commit.substr(0, 12));
-    pos = 0;
-    for (const auto& b : blobs) {
-        size_t nl = data.find('\n', pos);
-        if (nl == std::string::npos) break;
-        auto head = d2d::split(data.substr(pos, nl - pos), ' ');
-        pos = nl + 1;
-        if (head.size() < 3 || head[1] != "blob") continue;  // "<id> missing"
-        size_t size = static_cast<size_t>(std::stoull(head[2]));
-        if (pos + size > data.size()) break;
-        std::string text = data.substr(pos, size);
-        pos += size + 1;
-        if (size > kMaxFile) continue;
-        addFile(out, b.second, pathToUtf8(virtualRoot / pathFromUtf8(b.second)), std::move(text));
+    if (!readBlobs(top, blobs, out.commit.substr(0, 12), virtualRoot, out, error)) {
+        error += " for " + rev;
+        return false;
     }
     sortFiles(out);
     return true;
@@ -301,6 +318,104 @@ GitRefs listGitRefs(const std::string& repo) {
     }
     if (runCommand(git(repo) + "rev-parse --abbrev-ref HEAD", out, rc) && rc == 0) r.current = firstLine(out);
     return r;
+}
+
+bool listGitCommits(const std::string& repo, const std::string& range, int maxCount, std::vector<GitCommit>& out,
+                    std::string& error) {
+    out.clear();
+    std::string r = d2d::trim(range.empty() ? std::string("HEAD") : range);
+    if (!safeRevision(r)) {
+        error = "not a valid revision: " + r;
+        return false;
+    }
+    std::string text;
+    int rc = 0;
+    std::string cmd = git(repo) + "log --first-parent " + shellQuote("--format=%H%x1f%h%x1f%P%x1f%an%x1f%ad%x1f%s%x1e") +
+                      " --date=short";
+    if (maxCount > 0) cmd += " --max-count=" + std::to_string(maxCount);
+    cmd += " " + shellQuote(r) + " --";
+    if (!runCommand(cmd, text, rc) || rc != 0) {
+        error = "git log failed for " + r + " (not a git repository, or an unknown revision)";
+        return false;
+    }
+    for (const auto& rec : d2d::split(text, '\x1e')) {
+        auto f = d2d::split(d2d::trim(rec), '\x1f');
+        if (f.size() < 6) continue;
+        GitCommit c;
+        c.id = d2d::trim(f[0]);
+        c.shortId = f[1];
+        c.parent = d2d::split(f[2], ' ').empty() ? std::string() : d2d::split(f[2], ' ')[0];
+        c.author = f[3];
+        c.date = f[4];
+        c.subject = f[5];
+        out.push_back(c);
+    }
+    std::reverse(out.begin(), out.end());
+    return true;
+}
+
+bool advanceGitRevision(const Snapshot& prev, const std::string& to, const std::vector<std::string>& excludes,
+                        Snapshot& out, std::vector<std::string>& changedPaths, std::string& error) {
+    changedPaths.clear();
+    if (!safeRevision(to)) {
+        error = "not a valid revision: " + to;
+        return false;
+    }
+    std::string top = prev.root;
+    std::string commit;
+    int rc = 0;
+    if (!runCommand(git(top) + "rev-parse --verify --quiet " + shellQuote(to + "^{commit}"), commit, rc) || rc != 0 ||
+        firstLine(commit).empty()) {
+        error = "unknown revision: " + to;
+        return false;
+    }
+    commit = firstLine(commit);
+    const char* emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    std::string from = prev.commit.empty() ? std::string(emptyTree) : prev.commit;
+    std::string diff;
+    if (!runCommand(git(top) + "diff-tree -r -z --no-renames " + from + " " + commit, diff, rc) || rc != 0) {
+        error = "git diff-tree failed for " + to;
+        return false;
+    }
+    std::set<std::string> removed;
+    std::vector<std::pair<std::string, std::string>> blobs;
+    auto tokens = d2d::split(diff, '\0');
+    for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+        const std::string& meta = tokens[i];
+        if (meta.empty() || meta[0] != ':') continue;
+        const std::string& path = tokens[i + 1];
+        ++i;
+        auto m = d2d::split(meta.substr(1), ' ');
+        if (m.size() < 5 || skippedPath(path) || !wanted(path, excludes)) continue;
+        changedPaths.push_back(path);
+        removed.insert(path);
+        if (m[4] != "D" && m[1] != "160000") blobs.emplace_back(m[3], path);
+    }
+    std::error_code ec;
+    fs::path virtualRoot = fs::temp_directory_path(ec) / ("dag2impact-rev-" + commit.substr(0, 12));
+    Snapshot s;
+    s.label = prev.label;
+    s.root = top;
+    s.rev = to;
+    s.commit = commit;
+    for (const auto& f : prev.files) {
+        if (removed.count(f.path)) continue;
+        d2d::SourceFile g = f;
+        g.absPath = pathToUtf8(virtualRoot / pathFromUtf8(f.path));
+        s.files.push_back(std::move(g));
+    }
+    for (size_t i = 0; i < prev.ownerPaths.size(); ++i) {
+        if (removed.count(prev.ownerPaths[i])) continue;
+        s.ownerPaths.push_back(prev.ownerPaths[i]);
+        s.ownerFiles.push_back(prev.ownerFiles[i]);
+    }
+    if (!readBlobs(top, blobs, commit.substr(0, 12), virtualRoot, s, error)) {
+        error += " for " + to;
+        return false;
+    }
+    sortFiles(s);
+    out = std::move(s);
+    return true;
 }
 
 }  // namespace imp

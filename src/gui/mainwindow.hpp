@@ -50,6 +50,18 @@ struct RunOutput {
 // Reads both states, analyzes and (when `folder` is not empty) writes the reports. Safe in any thread.
 std::shared_ptr<RunOutput> runImpact(const imp::RunOptions& opt, const std::string& folder);
 
+// The history of a branch, made in a worker thread.
+struct HistoryOutput {
+    bool ok = false;
+    std::string error;
+    imp::RunOptions options;
+    std::string range;
+    imp::HistoryResult history;
+    std::vector<std::string> log;
+    double seconds = 0;
+};
+std::shared_ptr<HistoryOutput> runHistoryAnalysis(const imp::RunOptions& opt, const std::string& range, int maxCommits);
+
 class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
@@ -101,6 +113,12 @@ private:
     void renderReport();
     void showChange(QTreeWidgetItem* item);
     void showEntity(const QString& id);
+    void fillRecalc();
+    void startHistory();
+    void onHistory(std::shared_ptr<HistoryOutput> out);
+    void fillHistory();
+    void showHistoryStep(QTreeWidgetItem* item);
+    void openHistoryReport();
     void log(const QString& line);
     void setBusy(bool busy);
     QString levelLabel(imp::Level l) const;
@@ -155,9 +173,10 @@ private:
     QScrollArea* leftScroll_ = nullptr;
     QLabel* verdict_ = nullptr;
     QLabel* summary_ = nullptr;
-    QFrame* statFrame_[6] = {};
-    QLabel* statNum_[6] = {};
-    QLabel* statLbl_[6] = {};
+    static const int kStats = 7;
+    QFrame* statFrame_[kStats] = {};
+    QLabel* statNum_[kStats] = {};
+    QLabel* statLbl_[kStats] = {};
     QPushButton* copyMdBtn_ = nullptr;
     QPushButton* drawioBtn_ = nullptr;
     QPushButton* folderBtn_ = nullptr;
@@ -175,6 +194,22 @@ private:
     QLabel* legend_ = nullptr;
     QTextBrowser* entityDetails_ = nullptr;
     QTextBrowser* report_ = nullptr;
+    // Recalculation
+    QLabel* recalcHint_ = nullptr;
+    QTreeWidget* recalc_ = nullptr;
+    // History
+    QLabel* histRangeLabel_ = nullptr;
+    QComboBox* histRange_ = nullptr;
+    QLabel* histMaxLabel_ = nullptr;
+    QSpinBox* histMax_ = nullptr;
+    QPushButton* histBtn_ = nullptr;
+    QLineEdit* histFilter_ = nullptr;
+    QPushButton* histReportBtn_ = nullptr;
+    QLabel* histHint_ = nullptr;
+    QTreeWidget* history_ = nullptr;
+    QTextBrowser* histDetails_ = nullptr;
+    QThread* histWorker_ = nullptr;
+    std::shared_ptr<HistoryOutput> lastHistory_;
     QPlainTextEdit* log_ = nullptr;
     QLabel* status_ = nullptr;
     QSplitter* mainSplit_ = nullptr;

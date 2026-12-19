@@ -46,6 +46,10 @@ enum class ChangeKind {
     DagChanged,        // the DAG code changed
     ScheduleChanged,
     TableNoLongerWritten,  // a table that the base pipeline wrote is not written in head
+    // Data
+    ColumnLogicChanged,  // a column of a written table is computed differently (or no longer / now filled)
+    RowSetChanged,       // other rows are taken: FROM / JOIN, WHERE, GROUP BY, HAVING, DISTINCT, LIMIT
+    ParamChanged,        // a constant or a params entry of DAG code that the SQL uses
 };
 
 struct Change {

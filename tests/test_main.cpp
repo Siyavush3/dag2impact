@@ -8,8 +8,10 @@
 #include <string>
 #include <vector>
 
+#include "columns.hpp"
 #include "diff.hpp"
 #include "drawio.hpp"
+#include "history.hpp"
 #include "impact.hpp"
 #include "report.hpp"
 #include "runner.hpp"
@@ -407,6 +409,117 @@ CREATE TABLE dm.revenue (day Date, revenue Decimal(18, 2)) ENGINE = MergeTree OR
     CHECK_EQ(a.verdict, Level::Breaking);
 }
 
+const Recalc* findRecalc(const Analysis& a, const std::string& id, const std::string& column) {
+    for (const auto& r : a.recalc) {
+        if (r.table == id && r.column == column) return &r;
+    }
+    return nullptr;
+}
+
+TEST(column_parser) {
+    auto w = parseWrites(
+        "INSERT INTO dm.x (id, total) WITH o AS (SELECT id, amount * 2 AS gross FROM stg.orders WHERE ok = 1)\n"
+        "SELECT o.id, sum(o.gross) FROM o GROUP BY o.id;\n"
+        "CREATE MATERIALIZED VIEW mv TO mart.d AS SELECT toDate(ts) AS d, uniqExact(u) users FROM raw.e GROUP BY d;\n"
+        "INSERT INTO t2 SELECT * FROM raw.a;\n"
+        "CREATE TABLE plain (a Int32) ENGINE = Memory;\n",
+        "x.sql");
+    CHECK_EQ(w.size(), static_cast<size_t>(3));
+    if (w.size() == 3) {
+        CHECK_EQ(w[0].target, std::string("dm.x"));
+        CHECK_EQ(w[0].columns.size(), static_cast<size_t>(2));
+        if (w[0].columns.size() == 2) {
+            CHECK_EQ(w[0].columns[1].name, std::string("total"));
+            CHECK_HAS(w[0].columns[1].resolved, "amount * 2");
+            CHECK(!w[0].columns[1].refs.empty() && w[0].columns[1].refs[0].column == "amount");
+        }
+        CHECK_HAS(w[0].rowKey, "ok=1");  // the CTE filter belongs to the rows
+        CHECK_EQ(w[1].target, std::string("mart.d"));
+        CHECK(w[1].columns.size() == 2 && w[1].columns[1].name == "users");
+        CHECK(w[2].positional && !w[2].starFrom.empty());
+    }
+    CHECK_EQ(normalizeExpr("SUM( o.Amount )  *  2"), normalizeExpr("sum(amount)*2"));
+    auto prm = templateParams("x > {{ params.min_amount }} and d = '{{ ds }}'");
+    CHECK(std::find(prm.begin(), prm.end(), "params.min_amount") != prm.end());
+}
+
+TEST(column_logic) {
+    Files base = project();
+    base["ddl/dm.sql"] = "CREATE TABLE dm.customers (id UInt64, total Decimal(18, 2), cnt UInt64) ENGINE = MergeTree ORDER BY id;\n";
+    base["dags/sql/dm.sql"] =
+        "INSERT INTO dm.customers (id, total, cnt)\n"
+        "WITH o AS (SELECT id, amount * 2 AS gross FROM stg.orders)\n"
+        "SELECT id, sum(gross) AS total, count() AS cnt FROM o GROUP BY id;\n"
+        "INSERT INTO mart.top (id, total) SELECT id, total FROM dm.customers WHERE total > 10;\n"
+        "INSERT INTO mart.cnt (id, cnt) SELECT id, cnt FROM dm.customers;\n";
+    // The formula inside the CTE changes.
+    Files head = base;
+    head["dags/sql/dm.sql"] = d2d::replaceAll(base["dags/sql/dm.sql"], "amount * 2", "amount * 3");
+    Analysis a = run(base, head);
+    const Change* f = findChange(a.changes, ChangeKind::ColumnLogicChanged, "total");
+    CHECK(f && f->level == Level::Warning);
+    if (f) {
+        CHECK_HAS(f->before, "amount * 2");
+        CHECK_HAS(f->after, "amount * 3");
+    }
+    CHECK(findChange(a.changes, ChangeKind::ColumnLogicChanged, "cnt") == nullptr);
+    CHECK(findChange(a.changes, ChangeKind::SqlLogicChanged) == nullptr);
+    const Recalc* top = findRecalc(a, "tbl:mart.top", "total");
+    CHECK(top && top->hop == 1);
+    if (top) CHECK_EQ(top->via, std::string("dm.customers.total"));
+    CHECK(findRecalc(a, "tbl:mart.top", "") != nullptr);  // WHERE total > 10: other rows
+    CHECK(findRecalc(a, "tbl:mart.cnt", "cnt") == nullptr);
+    CHECK(findRecalc(a, "tbl:mart.cnt", "") == nullptr);
+    std::string md = renderMarkdown(a, ReportOptions());
+    CHECK_HAS(md, "Will recalculate");
+    CHECK_HAS(renderJsonReport(a, ReportOptions()), "\"recalc\": [");
+
+    // Only case, spaces and aliases differ.
+    Files same = base;
+    same["dags/sql/dm.sql"] = d2d::replaceAll(base["dags/sql/dm.sql"], "sum(gross) AS total", "SUM( gross )   total");
+    Analysis b = run(base, same);
+    CHECK(findChange(b.changes, ChangeKind::ColumnLogicChanged) == nullptr);
+    CHECK(findChange(b.changes, ChangeKind::RowSetChanged) == nullptr);
+    CHECK(b.recalc.empty());
+
+    // A column that is no longer filled.
+    Files less = base;
+    less["dags/sql/dm.sql"] = d2d::replaceAll(d2d::replaceAll(base["dags/sql/dm.sql"], "(id, total, cnt)", "(id, total)"),
+                                              ", count() AS cnt FROM o", " FROM o");
+    Analysis c = run(base, less);
+    const Change* gone = findChange(c.changes, ChangeKind::ColumnLogicChanged, "cnt");
+    CHECK(gone && gone->after.empty());
+    if (gone) CHECK_HAS(gone->note, "no longer filled");
+    CHECK(findRecalc(c, "tbl:mart.cnt", "cnt") != nullptr);
+}
+
+TEST(param_changed) {
+    auto dag = [](const std::string& v) {
+        return "from airflow import DAG\n"
+               "from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator\n"
+               "with DAG(dag_id=\"big\", schedule=\"@daily\") as dag:\n"
+               "    t = SQLExecuteQueryOperator(\n"
+               "        task_id=\"big\",\n"
+               "        sql=\"INSERT INTO dm.big SELECT id, amount FROM stg.orders WHERE amount > {{ params.min_amount }}\",\n"
+               "        params={\"min_amount\": " + v + "},\n"
+               "    )\n";
+    };
+    Files base = project(), head = project();
+    base["dags/big.py"] = dag("5");
+    head["dags/big.py"] = dag("10");
+    Analysis a = run(base, head);
+    const Change* p = findChange(a.changes, ChangeKind::ParamChanged, "params.min_amount");
+    CHECK(p && p->level == Level::Warning);
+    if (p) {
+        CHECK_EQ(p->before, std::string("5"));
+        CHECK_EQ(p->after, std::string("10"));
+        CHECK_HAS(p->table, "dm.big");
+    }
+    CHECK(findRecalc(a, "tbl:dm.big", "") != nullptr);
+    CHECK(findChange(a.changes, ChangeKind::DagChanged) == nullptr);  // told by the parameter
+    CHECK(a.impact("tbl:dm.big") != nullptr);
+}
+
 TEST(not_written_any_more) {
     Files head = project();
     head.erase("dags/sql/stg_orders.sql");
@@ -429,8 +542,11 @@ TEST(sql_logic_and_schedule) {
         "-- only paid orders\nINSERT INTO stg.orders SELECT id, amount, status FROM raw.orders WHERE status = 'paid';\n";
     head["dags/revenue.py"] = d2d::replaceAll(head["dags/revenue.py"], "@daily", "@weekly");
     Analysis a = run(project(), head);
-    const Change* sql = findChange(a.changes, ChangeKind::SqlLogicChanged);
-    CHECK(sql && sql->level == Level::Warning);
+    // A new WHERE: told as other rows, not as a whole file.
+    const Change* rows = findChange(a.changes, ChangeKind::RowSetChanged);
+    CHECK(rows && rows->level == Level::Warning);
+    if (rows) CHECK_HAS(rows->after, "status = 'paid'");
+    CHECK(findChange(a.changes, ChangeKind::SqlLogicChanged) == nullptr);
     const Change* sch = findChange(a.changes, ChangeKind::ScheduleChanged);
     CHECK(sch && sch->level == Level::Warning);
     if (sch) {
@@ -611,6 +727,87 @@ TEST(git_revisions) {
     o.baseRev = "no-such-branch";
     RunResult bad;
     CHECK(!analyzeRun(o, bad, err, nullptr));
+    removeTree(root);
+}
+
+TEST(git_history) {
+    namespace fs = std::filesystem;
+    std::string out;
+    int code = 0;
+    if (!runCommand("git --version", out, code) || code != 0) {
+        std::cout << "     (git not found, skipped)\n";
+        return;
+    }
+    fs::path root = fs::temp_directory_path() / "dag2impact-history-test";
+    std::error_code ec;
+    removeTree(root);
+    fs::create_directories(root, ec);
+    auto writeAll = [&](const Files& files) {
+        for (const auto& kv : files) {
+            fs::path p = root / d2d::pathFromUtf8(kv.first);
+            fs::create_directories(p.parent_path(), ec);
+            d2d::writeTextFile(p, kv.second);
+        }
+    };
+    std::string git = "git -C " + shellQuote(d2d::pathToUtf8(root)) +
+                      " -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false ";
+    Files files = project();
+    writeAll(files);
+    CHECK(runCommand(git + "init -q -b main", out, code) && code == 0);
+    CHECK(runCommand(git + "add -A", out, code) && code == 0);
+    CHECK(runCommand(git + "commit -q -m first", out, code) && code == 0);
+    files["dags/sql/stg_orders.sql"] = "INSERT INTO stg.orders SELECT id, amount, status FROM raw.orders WHERE status = 'paid';\n";
+    writeAll(files);
+    CHECK(runCommand(git + "commit -q -am \"only paid\"", out, code) && code == 0);
+    writeAll({{"README.md", "docs\n"}});
+    CHECK(runCommand(git + "add -A", out, code) && code == 0);
+    CHECK(runCommand(git + "commit -q -m docs", out, code) && code == 0);
+    files["ddl/tables.sql"] = d2d::replaceAll(files["ddl/tables.sql"], ", note String", "");
+    writeAll(files);
+    CHECK(runCommand(git + "commit -q -am \"drop note\"", out, code) && code == 0);
+
+    std::vector<GitCommit> commits;
+    std::string err;
+    CHECK(listGitCommits(d2d::pathToUtf8(root), "main", 0, commits, err));
+    CHECK_EQ(commits.size(), static_cast<size_t>(4));
+    if (commits.size() == 4) {
+        CHECK_EQ(commits[0].subject, std::string("first"));
+        CHECK(commits[0].parent.empty());
+        CHECK_EQ(commits[3].parent, commits[2].id);
+    }
+    CHECK(!listGitCommits(d2d::pathToUtf8(root), "--all", 0, commits, err));
+
+    HistoryOptions ho;
+    ho.repo = d2d::pathToUtf8(root);
+    ho.range = "main";
+    HistoryResult h;
+    CHECK(analyzeHistory(ho, h, err));
+    CHECK_EQ(h.steps.size(), static_cast<size_t>(4));
+    if (h.steps.size() == 4) {
+        CHECK(h.steps[0].analyzed && findChange(h.steps[0].analysis.changes, ChangeKind::TableAdded) != nullptr);
+        CHECK(findChange(h.steps[1].analysis.changes, ChangeKind::RowSetChanged) != nullptr);
+        CHECK(!h.steps[2].analyzed);  // README only
+        const Change* drop = findChange(h.steps[3].analysis.changes, ChangeKind::ColumnDropped, "note");
+        CHECK(drop && drop->level == Level::Breaking);
+        CHECK_EQ(h.steps[3].analysis.verdict, Level::Breaking);
+    }
+    CHECK_EQ(h.stepsWith(Level::Breaking), 1);
+    bool noteSeen = false;
+    for (const auto& kv : historyTimeline(h)) noteSeen |= kv.first == "raw.orders.note";
+    CHECK(noteSeen);
+    ReportOptions ro;
+    std::string md = renderHistoryMarkdown(h, ro);
+    CHECK_HAS(md, "drop note");
+    CHECK_HAS(md, "only paid");
+    CHECK_HAS(renderHistoryJson(h, ro), "\"with_changes\": 3");
+    CHECK_HAS(renderHistoryHtml(h, ro), "raw.orders.note");
+
+    // The last two commits only.
+    ho.maxCommits = 2;
+    HistoryResult last;
+    CHECK(analyzeHistory(ho, last, err));
+    CHECK_EQ(last.steps.size(), static_cast<size_t>(2));
+    if (last.steps.size() == 2) CHECK(findChange(last.steps[1].analysis.changes, ChangeKind::ColumnDropped) != nullptr);
     removeTree(root);
 }
 

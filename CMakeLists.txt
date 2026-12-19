@@ -54,7 +54,9 @@ function(im_add_cores suffix)
     target_link_libraries(ddl_core${suffix} PUBLIC d2d_core${suffix})
 
     add_library(im_core${suffix} STATIC
+        src/core/columns.cpp
         src/core/diff.cpp
+        src/core/history.cpp
         src/core/drawio.cpp
         src/core/impact.cpp
         src/core/report.cpp
