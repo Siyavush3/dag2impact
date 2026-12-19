@@ -4,31 +4,7 @@ All notable changes to this project are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
-
-### Added
-
-- Column logic. For every `INSERT ... SELECT`, `CREATE TABLE ... AS` and view
-  the expression of each column and the set of rows are compared, CTEs and
-  subqueries put in. New warnings: `column_logic_changed` (a formula changed,
-  a column is no longer or now filled), `rows_changed` (`WHERE`, `JOIN`,
-  `GROUP BY`, `HAVING`, `DISTINCT`, `LIMIT`) and `param_changed` (a DAG
-  parameter or constant that the SQL uses).
-- Recalculation: the column lineage of the head is followed downstream from
-  each changed column, row set or parameter. Section "Will recalculate" in
-  Markdown and HTML, `recalc` in JSON, final marts that need a backfill.
-- `--history`: every first-parent commit of a branch against its parent, with
-  `--max-commits N` and `--base REV` to start after a revision. Writes
-  `history.md`, `history.json` and `history.html`: commits, their changes and
-  the life of every table, column, DAG and parameter.
-- App: Recalculation and History tabs, a "marts to recalc." card.
-
-### Fixed
-
-- Git revisions were not read on Linux and macOS: `git for-each-ref
-  --format=%(refname)` is now quoted for `sh`.
-
-## [0.1.0] - 2026-12-18
+## [0.1.0] - 2026-12-19
 
 First release.
 
@@ -52,10 +28,23 @@ First release.
   (light and dark) and a draw.io diagram colored by hop (`--impact-only`).
   English and Russian.
 - `--fail-on breaking|warning|never` with exit code 3 for CI.
+- Column logic. For every `INSERT ... SELECT`, `CREATE TABLE ... AS` and view
+  the expression of each column and the set of rows are compared, CTEs and
+  subqueries put in. New warnings: `column_logic_changed` (a formula changed,
+  a column is no longer or now filled), `rows_changed` (`WHERE`, `JOIN`,
+  `GROUP BY`, `HAVING`, `DISTINCT`, `LIMIT`) and `param_changed` (a DAG
+  parameter or constant that the SQL uses).
+- Recalculation: the column lineage of the head is followed downstream from
+  each changed column, row set or parameter. Section "Will recalculate" in
+  Markdown and HTML, `recalc` in JSON, final marts that need a backfill.
+- `--history`: every first-parent commit of a branch against its parent, with
+  `--max-commits N` and `--base REV` to start after a revision. Writes
+  `history.md`, `history.json` and `history.html`: commits, their changes and
+  the life of every table, column, DAG and parameter.
 - Desktop app (Qt 6 / Qt 5.15): two folders or a git repository with branch and
   commit lists, summary cards, changes with a level filter, blast radius tree
-  and graph, report, "Copy Markdown for the PR", "Open in draw.io", light and
-  dark themes, English and Russian.
+  and graph, recalculation, history of a branch, report, "Copy Markdown for the
+  PR", "Open in draw.io", light and dark themes, English and Russian.
 - Windows installer (x64 and x86) with an optional PATH entry and an Explorer
   folder menu item; `.deb` and `tar.gz` for Linux, an app bundle for macOS.
 
