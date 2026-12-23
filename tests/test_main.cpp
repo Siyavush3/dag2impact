@@ -13,6 +13,7 @@
 #include "drawio.hpp"
 #include "history.hpp"
 #include "impact.hpp"
+#include "path.hpp"
 #include "report.hpp"
 #include "runner.hpp"
 #include "schema.hpp"
@@ -620,6 +621,83 @@ TEST(reports) {
     std::string only = renderImpactDrawio(a, true, "en");
     CHECK(only.size() < dio.size());
     CHECK_NOT_HAS(only, "ref.days");
+}
+
+TEST(error_path) {
+    Files head = project();
+    head["ddl/tables.sql"] = R"(
+CREATE TABLE raw.orders (id UInt64, amount Decimal(18, 2), note String) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE stg.orders (id UInt64, amount Decimal(18, 2), status String) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE dm.revenue (day Date, revenue Decimal(18, 2)) ENGINE = MergeTree ORDER BY day;
+)";
+    Analysis a = run(project(), head);
+    PathGraph g = impactPath(a, "en");
+    const int mr = g.index("mr"), file = g.index("file:ddl/tables.sql"), raw = g.index("tbl:raw.orders"),
+              load = g.index("dag:load"), stg = g.index("tbl:stg.orders"), rev = g.index("tbl:dm.revenue");
+    CHECK(mr >= 0 && file >= 0 && raw >= 0 && load >= 0 && stg >= 0 && rev >= 0);
+    if (mr < 0 || file < 0 || raw < 0 || load < 0 || stg < 0 || rev < 0) return;
+    CHECK(g.index("dag:calendar") < 0);  // not reached
+    // Columns from the MR to the mart.
+    CHECK_EQ(g.nodes[mr].layer, 0);
+    CHECK_EQ(g.nodes[file].layer, 1);
+    CHECK_EQ(g.nodes[raw].layer, 2);
+    CHECK(g.nodes[load].layer > g.nodes[raw].layer);
+    CHECK(g.nodes[stg].layer > g.nodes[load].layer);
+    CHECK(g.nodes[rev].layer > g.nodes[stg].layer);
+    CHECK(g.nodes[rev].final);
+    CHECK_EQ(g.nodes[raw].state, std::string("changed"));
+    CHECK_EQ(g.nodes[rev].state, std::string("reached"));
+    // The query of the DAG still reads the dropped column: it fails, along a broken link.
+    CHECK_EQ(g.nodes[load].state, std::string("fails"));
+    CHECK_HAS(g.nodes[load].lines.empty() ? std::string() : g.nodes[load].lines[0].text, "uses dropped column raw.orders.status");
+    bool broken = false;
+    for (const auto& e : g.edges) broken = broken || (e.from == raw && e.to == load && e.kind == "broken");
+    CHECK(broken);
+    CHECK_HAS(g.nodes[file].lines.empty() ? std::string() : g.nodes[file].lines[0].text, "raw.orders: column status dropped");
+    // Cards of a column do not overlap.
+    for (size_t i = 0; i < g.nodes.size(); ++i) {
+        for (size_t j = i + 1; j < g.nodes.size(); ++j) {
+            const auto& x = g.nodes[i];
+            const auto& y = g.nodes[j];
+            if (x.layer != y.layer) continue;
+            CHECK(x.y + x.h <= y.y || y.y + y.h <= x.y);
+        }
+    }
+    CHECK(g.width > 0 && g.height > 0);
+    // The way to the mart, and the highlight of a node.
+    auto way = pathTo(g, rev);
+    CHECK(way.size() >= 5 && way.front() == mr && way.back() == rev);
+    CHECK(std::find(way.begin(), way.end(), raw) != way.end());
+    std::vector<char> nodes, edges;
+    pathThrough(g, stg, nodes, edges);
+    CHECK(nodes[mr] && nodes[raw] && nodes[stg] && nodes[rev]);
+    auto chains = pathChains(g);
+    CHECK(!chains.empty() && chains[0].back() == rev);
+    // Renderers.
+    std::string mm = renderMermaid(g, "en");
+    CHECK_HAS(mm, "```mermaid\nflowchart LR\n");
+    CHECK_HAS(mm, " -. ✕ .-> ");
+    CHECK_HAS(mm, "classDef fails");
+    std::string svg = renderPathSvg(g, "ru", "auto", true);
+    CHECK_HAS(svg, "<svg");
+    CHECK_HAS(svg, "pc fails");
+    CHECK_HAS(svg, "УПАДЁТ");
+    CHECK_HAS(svg, "prefers-color-scheme: dark");
+    CHECK_HAS(svg, "<script>");
+    ReportOptions ro;
+    std::string md = renderMarkdown(a, ro);
+    CHECK_HAS(md, "### \xF0\x9F\xA7\xAD Path from the MR");
+    CHECK_HAS(md, "`ddl/tables.sql` → `raw.orders` → DAG `load` ⛔ → `stg.orders` → DAG `revenue` → **`dm.revenue`**");
+    CHECK_HAS(md, "```mermaid");
+    std::string html = renderHtml(a, ro);
+    CHECK_HAS(html, "class=\"pathsvg\"");
+    CHECK_HAS(html, "Click a card");
+    // Only problems: the safe column `note` added nowhere, so the graph stays; safe nodes go.
+    PathOptions po;
+    po.safeSeeds = false;
+    PathGraph p = impactPath(a, "en", po);
+    for (const auto& n : p.nodes) CHECK(n.kind == "mr" || n.level != Level::Safe);
+    CHECK(p.index("tbl:dm.revenue") >= 0);
 }
 
 TEST(runner_folders) {

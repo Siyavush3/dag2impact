@@ -59,6 +59,7 @@ function(im_add_cores suffix)
         src/core/history.cpp
         src/core/drawio.cpp
         src/core/impact.cpp
+        src/core/path.cpp
         src/core/report.cpp
         src/core/runner.cpp
         src/core/schema.cpp
@@ -136,6 +137,7 @@ if(DAG2IMPACT_BUILD_GUI AND QT_VERSION_MAJOR)
         src/gui/main.cpp
         src/gui/mainwindow.cpp
         src/gui/diagramview.cpp
+        src/gui/pathview.cpp
         src/gui/theme.cpp
         src/gui/i18n.cpp
         resources/gui.qrc)

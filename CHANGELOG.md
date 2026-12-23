@@ -4,6 +4,21 @@ All notable changes to this project are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- The path of an error from the MR: the changed files, the tables and DAGs
+  they change, everything below them and the final marts, in columns from left
+  to right. Nodes that will fail at run time (they still read a dropped table,
+  column or value) are marked, and broken links are drawn as dashed red edges.
+- The app opens on this graph ("Error path"): a click on a card keeps only its
+  path, the panel on the right lists the way from the MR and the marts below.
+  "Only problems" hides safe changes; a double-click on a change opens its path.
+- The HTML report draws the same graph; a click on a card highlights its path.
+- The Markdown comment lists the paths from the MR to every final mart and
+  adds the graph as a Mermaid diagram, which GitHub and GitLab draw.
+
 ## [0.1.0] - 2026-12-19
 
 First release.

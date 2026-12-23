@@ -8,6 +8,7 @@
 #include <sstream>
 
 #include "drawio.hpp"
+#include "path.hpp"
 #include "layout.hpp"
 #include "util.hpp"
 
@@ -420,6 +421,39 @@ std::string renderMarkdown(const Analysis& a, const ReportOptions& opt) {
         o << "\n";
     }
 
+    {
+        PathGraph pg = impactPath(a, L);
+        auto chains = pathChains(pg, 12);
+        // A chain worth showing goes past the object of the change.
+        std::vector<std::vector<int>> shown;
+        for (const auto& ch : chains) {
+            if (ch.size() >= 3) shown.push_back(ch);
+        }
+        if (!shown.empty()) {
+            o << "### \xF0\x9F\xA7\xAD " << T(L, "Path from the MR", "Путь от MR") << "\n\n";
+            for (const auto& ch : shown) {
+                Level worst = Level::Safe;
+                std::vector<std::string> parts;
+                for (int i : ch) {
+                    const PathNode& n = pg.nodes[static_cast<size_t>(i)];
+                    if (n.kind == "mr") continue;
+                    worst = std::max(worst, n.level);
+                    std::string t = n.kind == "file" ? q(n.files.empty() ? n.title : n.files[0]) : q(n.title);
+                    if (n.kind == "dag") t = "DAG " + t;
+                    if (n.final) t = "**" + t + "**";
+                    if (n.state == "fails") t += " \xE2\x9B\x94";
+                    parts.push_back(t);
+                }
+                o << "- " << levelEmoji(worst) << " " << join(parts, " → ") << "\n";
+            }
+            std::string mm = renderMermaid(pg, L);
+            if (!mm.empty()) {
+                o << "\n<details><summary>" << T(L, "Graph", "Граф") << "</summary>\n\n" << mm << "\n</details>\n";
+            }
+            o << "\n";
+        }
+    }
+
     auto table = [&](const std::vector<const Change*>& list) {
         o << "| | " << T(L, "Object", "Объект") << " | " << T(L, "Change", "Изменение") << " | " << T(L, "Where", "Где")
           << " |\n|---|---|---|---|\n";
@@ -710,56 +744,6 @@ std::string entityBadge(const Entity* e, const std::string& lang) {
     return badge("r-other", e->variant);
 }
 
-// The blast radius as an SVG picture, laid out by the dag2drawio layout.
-std::string svgGraph(const Analysis& a, const std::string& lang, const Colors& c) {
-    d2d::Graph g = impactGraph(a, lang);
-    if (g.nodes().empty()) return {};
-    d2d::LayoutOptions lo;
-    lo.leftToRight = true;
-    auto boxes = d2d::layoutGraph(g, lo);
-    double w = 0, h = 0;
-    for (const auto& kv : boxes) {
-        w = std::max(w, kv.second.x + kv.second.w);
-        h = std::max(h, kv.second.y + kv.second.h);
-    }
-    std::ostringstream o;
-    o << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" << w + 20 << "\" height=\"" << h + 20 << "\" viewBox=\"-10 -10 "
-      << w + 20 << " " << h + 20 << "\" style=\"max-width: 100%; height: auto;\">\n"
-      << "<defs><marker id=\"arr\" viewBox=\"0 0 10 10\" refX=\"10\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" "
-         "orient=\"auto-start-reverse\"><path d=\"M0,0 L10,5 L0,10 z\" fill=\""
-      << c.muted << "\"/></marker></defs>\n";
-    for (const auto& e : g.edges()) {
-        auto ia = boxes.find(e.from), ib = boxes.find(e.to);
-        if (ia == boxes.end() || ib == boxes.end()) continue;
-        const auto& p = ia->second;
-        const auto& r = ib->second;
-        double x1 = p.x + p.w, y1 = p.y + p.h / 2, x2 = r.x, y2 = r.y + r.h / 2;
-        double mx = (x1 + x2) / 2;
-        o << "<path d=\"M" << x1 << "," << y1 << " C" << mx << "," << y1 << " " << mx << "," << y2 << " " << x2 << "," << y2
-          << "\" fill=\"none\" stroke=\"" << c.muted << "\" stroke-width=\"1.3\" marker-end=\"url(#arr)\"/>\n";
-    }
-    for (const auto& n : g.nodes()) {
-        auto it = boxes.find(n.id);
-        if (it == boxes.end()) continue;
-        const auto& b = it->second;
-        ZoneColor zc = zoneColor(a.impact(n.id));
-        bool dag = n.kind == d2d::NodeKind::Pipeline;
-        o << "<g><title>" << esc(n.tooltip) << "</title><rect x=\"" << b.x << "\" y=\"" << b.y << "\" width=\"" << b.w
-          << "\" height=\"" << b.h << "\" rx=\"" << (dag ? 4 : 10) << "\" fill=\"" << zc.fill << "\" stroke=\"" << zc.stroke
-          << "\" stroke-width=\"" << (a.impact(n.id) && a.impact(n.id)->hop == 0 ? 2.2 : 1.2) << "\"/>"
-          << "<text x=\"" << b.x + b.w / 2 << "\" y=\"" << b.y + (n.subtitle.empty() ? b.h / 2 + 4 : b.h / 2 - 2)
-          << "\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"#1f2328\">" << esc(n.label) << "</text>";
-        if (!n.subtitle.empty()) {
-            o << "<text x=\"" << b.x + b.w / 2 << "\" y=\"" << b.y + b.h / 2 + 13
-              << "\" text-anchor=\"middle\" font-size=\"10\" fill=\"#57606a\">" << esc(d2d::split(n.subtitle, '\n')[0])
-              << "</text>";
-        }
-        o << "</g>\n";
-    }
-    o << "</svg>\n";
-    return o.str();
-}
-
 }  // namespace
 
 std::string renderHtml(const Analysis& a, const ReportOptions& opt, const std::string& theme, bool full, bool svg) {
@@ -809,6 +793,19 @@ std::string renderHtml(const Analysis& a, const ReportOptions& opt, const std::s
         o << "</tr></table>\n";
     }
 
+    if (svg && !a.changes.empty()) {
+        PathGraph pg = impactPath(a, L);
+        if (pg.nodes.size() > 1) {
+            o << "<h2>" << T(L, "Path from the MR", "Путь от MR") << "</h2>\n<p class=\"why\">"
+              << T(L, "From the changed files to the tables, DAGs and final marts below them. Click a card to see only its path; "
+                      "click it again or the background to see everything.",
+                   "От изменённых файлов к таблицам, DAG и витринам ниже по графу. Нажмите на карточку, чтобы оставить только "
+                   "её путь; нажмите ещё раз или на фон, чтобы вернуть всё.")
+              << "</p>\n"
+              << renderPathSvg(pg, L, theme, true);
+        }
+    }
+
     if (!a.broken.empty()) {
         o << "<h2>" << T(L, "Broken links", "Битые связи") << "</h2>\n<table width=\"100%\" cellspacing=\"0\">";
         for (const auto& b : a.broken) {
@@ -841,7 +838,6 @@ std::string renderHtml(const Analysis& a, const ReportOptions& opt, const std::s
 
     if (!a.impacted.empty()) {
         o << "<h2>" << T(L, "Blast radius", "Радиус поражения") << "</h2>\n";
-        if (svg) o << svgGraph(a, L, colors);
         o << "<table width=\"100%\" cellspacing=\"0\"><tr><th></th><th>" << T(L, "Table or DAG", "Таблица или DAG") << "</th><th>"
           << T(L, "Kind", "Тип") << "</th><th>" << T(L, "Reached from", "Через") << "</th><th>" << T(L, "Owners", "Владельцы")
           << "</th></tr>\n";

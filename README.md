@@ -20,7 +20,7 @@ Offline. Nothing is run. A desktop app and a small command line tool.
 
 ---
 
-![dag2impact app](docs/images/app-en-changes.png)
+![dag2impact app: the path of an error from the MR to the final mart](docs/images/app-en-path.png)
 
 ## What it does
 
@@ -37,9 +37,12 @@ questions in one pull request comment:
   a changed `ORDER BY` or `PARTITION BY` are **breaking**; a wider type, a new
   engine, a new schedule or new SQL logic need **attention**; new tables and
   nullable columns are **safe**.
-* **What is downstream.** From each changed table or DAG the graph is
-  followed down, hop by hop: intermediate tables, final marts, the DAGs that
-  read them and their schedules.
+* **What is downstream, and how the error gets there.** From each changed
+  file the graph is followed down: the tables and DAGs it changes, the
+  intermediate tables, the DAGs that read them, the final marts. The app and
+  the HTML report draw it as columns from the MR to the marts; a click on a
+  card keeps only its path. The pull request comment gets the same paths as
+  text and as a Mermaid diagram, which GitHub and GitLab draw.
 * **Which numbers will change.** Nothing breaks, but `amount - discount`
   becomes `amount - discount - bonus`, a `WHERE` gets one more condition, or
   a `params={"min_ltv": 100}` value changes. Each column of each `INSERT`,
@@ -68,6 +71,13 @@ in which commit.
 - column `stg.orders.discount` is dropped, but still used
   - `dags/sql/dm_orders.sql:6` — `o.amount - o.discount AS net_amount,`
 
+### 🧭 Path from the MR
+- 🔴 `migrations/V2__orders_channel_and_cleanup.sql` → `raw.refunds` → `dm.orders` ⛔ → DAG `daily_revenue` → **`mart.daily_revenue`**
+- 🔴 `migrations/V2__orders_channel_and_cleanup.sql` → `raw.refunds` → `dm.orders` ⛔ → **`mart.customer_ltv`**
+- 🟡 `dags/events_daily.py` → **`mart.daily_events`**
+
+<details><summary>Graph</summary> a Mermaid flowchart of the same path </details>
+
 ### Blast radius
 - 🔴 `raw.orders` · source · changed · @data-platform
 - 🔴 `stg.orders` · intermediate · changed · @data-platform @data-engineering
@@ -85,23 +95,29 @@ in which commit.
 | 1 | `mart.daily_revenue` **final** | all rows | `dm.orders.*` |
 ```
 
+The whole path of the example, as the app and the HTML report draw it: red
+cards are breaking changes, a dashed red card fails at run time, orange cards
+are at risk below, a thick border is a final mart.
+
+![The path from the MR to the final marts](docs/images/app-en-path-full.png)
+
 You get four outputs in `impact/`:
 
 | File | What it is | Use it in |
 |---|---|---|
-| `impact.md` | Verdict, changes table, broken links, blast radius tree, columns to recalculate, reviewers | a pull request comment |
+| `impact.md` | Verdict, broken links, paths from the MR to the final marts with a Mermaid graph, changes table, blast radius tree, columns to recalculate, reviewers | a pull request comment |
 | `impact.json` | The same data for your own rules | a CI gate, a bot, a dashboard |
-| `impact.html` | A report with the graph, light or dark like the system | a browser, a wiki, an email |
+| `impact.html` | A report with the clickable path graph, light or dark like the system | a browser, a wiki, an email |
 | `impact.drawio` | The blast radius as a diagram: changed nodes red, 1 hop orange, 2+ hops yellow, the rest grey | [draw.io](https://www.drawio.com/) |
 
 <table>
 <tr>
-<td><img src="docs/images/app-en-radius.png" alt="Blast radius"></td>
+<td><img src="docs/images/app-en-changes.png" alt="Changes"></td>
 <td><img src="docs/images/app-en-dark.png" alt="Dark theme"></td>
 </tr>
 <tr>
-<td align="center">Blast radius: the tree and the graph</td>
-<td align="center">The report, dark theme</td>
+<td align="center">Changes: double-click a row to see its path</td>
+<td align="center">Error path, dark theme</td>
 </tr>
 <tr>
 <td><img src="docs/images/app-en-recalc.png" alt="Recalculation"></td>

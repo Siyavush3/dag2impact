@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "path.hpp"
 #include "runner.hpp"
 
 class QAction;
@@ -35,6 +36,7 @@ class QTreeWidgetItem;
 namespace gui {
 
 class DiagramView;
+class PathView;
 
 // Result of one run, made in a worker thread.
 struct RunOutput {
@@ -110,6 +112,9 @@ private:
     void fillStats();
     void fillChanges();
     void fillRadius();
+    void fillPath();
+    void showPathNode(int index);
+    void openPath(const std::string& id);
     void renderReport();
     void showChange(QTreeWidgetItem* item);
     void showEntity(const QString& id);
@@ -181,6 +186,16 @@ private:
     QPushButton* drawioBtn_ = nullptr;
     QPushButton* folderBtn_ = nullptr;
     QTabWidget* tabs_ = nullptr;
+    // Error path
+    PathView* path_ = nullptr;
+    QTextBrowser* pathDetails_ = nullptr;
+    QCheckBox* pathProblems_ = nullptr;
+    QLineEdit* pathSearch_ = nullptr;
+    QLabel* pathLegend_ = nullptr;
+    QToolButton* pathAll_ = nullptr;
+    QToolButton* pathZoomIn_ = nullptr;
+    QToolButton* pathZoomOut_ = nullptr;
+    QToolButton* pathFit_ = nullptr;
     QComboBox* levelFilter_ = nullptr;
     QLabel* filterLabel_ = nullptr;
     QTreeWidget* changes_ = nullptr;

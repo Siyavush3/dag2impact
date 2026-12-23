@@ -52,6 +52,7 @@
 #include <set>
 
 #include "diagramview.hpp"
+#include "pathview.hpp"
 #include "drawio.hpp"
 #include "i18n.hpp"
 #include "theme.hpp"
@@ -383,6 +384,43 @@ void MainWindow::buildUi() {
     tabs_ = new QTabWidget;
     tabs_->setDocumentMode(true);
 
+    // Error path: the MR, the changed files, the tables and DAGs below them, the final marts.
+    auto* pathSplit = new QSplitter(Qt::Horizontal);
+    auto* pathPage = new QWidget;
+    auto* pv = new QVBoxLayout(pathPage);
+    pv->setContentsMargins(0, 6, 0, 0);
+    auto* pbar = new QHBoxLayout;
+    pathProblems_ = new QCheckBox;
+    pathSearch_ = new QLineEdit;
+    pathSearch_->setClearButtonEnabled(true);
+    pathSearch_->setMinimumWidth(170);
+    pathSearch_->setMaximumWidth(240);
+    pathLegend_ = new QLabel;
+    pathLegend_->setTextFormat(Qt::RichText);
+    pathAll_ = new QToolButton;
+    pathZoomOut_ = new QToolButton;
+    pathZoomOut_->setText(QString::fromUtf8("−"));
+    pathZoomIn_ = new QToolButton;
+    pathZoomIn_->setText("+");
+    pathFit_ = new QToolButton;
+    pbar->addWidget(pathProblems_);
+    pbar->addWidget(pathSearch_);
+    pbar->addStretch(1);
+    for (auto* b : {pathAll_, pathZoomOut_, pathZoomIn_, pathFit_}) pbar->addWidget(b);
+    pv->addLayout(pbar);
+    pv->addWidget(pathLegend_);
+    path_ = new PathView;
+    pv->addWidget(path_, 1);
+    pathDetails_ = new QTextBrowser;
+    pathDetails_->setOpenLinks(false);
+    pathDetails_->setMinimumWidth(250);
+    pathSplit->addWidget(pathPage);
+    pathSplit->addWidget(pathDetails_);
+    pathSplit->setStretchFactor(0, 4);
+    pathSplit->setStretchFactor(1, 1);
+    pathSplit->setSizes({700, 290});
+    tabs_->addTab(pathSplit, "");
+
     // Changes
     auto* changesPage = new QWidget;
     auto* cv = new QVBoxLayout(changesPage);
@@ -600,10 +638,39 @@ void MainWindow::buildUi() {
     connect(report_, &QTextBrowser::anchorClicked, this, openLink);
     connect(changeDetails_, &QTextBrowser::anchorClicked, this, [this](const QUrl& url) {
         QString id = url.toString();
+        if (id.startsWith("path:")) {
+            openPath(us(id.mid(5)));
+            return;
+        }
         if (!id.startsWith("ent:")) return;
-        tabs_->setCurrentIndex(1);
+        tabs_->setCurrentIndex(2);
         diagram_->selectNode(id.mid(4));
         showEntity(id.mid(4));
+    });
+    connect(changes_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int) {
+        if (!item || !last_ || !last_->ok) return;
+        const imp::Analysis& a = last_->result.analysis;
+        const int data = item->data(0, Qt::UserRole).toInt();
+        if (data < 0) openPath(a.broken[static_cast<size_t>(-1 - data)].table);
+        else openPath(a.changes[static_cast<size_t>(data)].object);
+    });
+    path_->onSelectionChanged = [this](int i) { showPathNode(i); };
+    connect(pathProblems_, &QCheckBox::toggled, this, [this](bool) { fillPath(); });
+    connect(pathSearch_, &QLineEdit::returnPressed, this, [this]() { path_->search(pathSearch_->text()); });
+    connect(pathSearch_, &QLineEdit::textEdited, this, [this](const QString& t) {
+        if (t.trimmed().size() >= 2) path_->search(t);
+    });
+    connect(pathAll_, &QToolButton::clicked, this, [this]() {
+        path_->selectNode(-1, false);
+        path_->zoomToReadable();
+    });
+    connect(pathZoomIn_, &QToolButton::clicked, this, [this]() { path_->zoomIn(); });
+    connect(pathZoomOut_, &QToolButton::clicked, this, [this]() { path_->zoomOut(); });
+    connect(pathFit_, &QToolButton::clicked, this, [this]() { path_->zoomToFit(); });
+    connect(pathDetails_, &QTextBrowser::anchorClicked, this, [this](const QUrl& url) {
+        QString t = url.toString();
+        if (t.startsWith("pn:")) path_->selectNode(t.mid(3).toInt());
+        else if (t == "all") path_->selectNode(-1, false);
     });
 }
 
@@ -729,12 +796,35 @@ void MainWindow::retranslate() {
     folderBtn_->setText(L("Open folder"));
     const char* statNames[] = {"breaking", "warnings", "safe", "broken links", "final marts", "DAGs", "marts to recalc."};
     for (int i = 0; i < kStats; ++i) statLbl_[i]->setText(L(statNames[i]));
-    tabs_->setTabText(0, L("Changes"));
-    tabs_->setTabText(1, L("Blast radius"));
-    tabs_->setTabText(2, L("Recalculation"));
-    tabs_->setTabText(3, L("Report"));
-    tabs_->setTabText(4, L("History"));
-    tabs_->setTabText(5, L("Log"));
+    tabs_->setTabText(0, L("Error path"));
+    tabs_->setTabText(1, L("Changes"));
+    tabs_->setTabText(2, L("Blast radius"));
+    tabs_->setTabText(3, L("Recalculation"));
+    tabs_->setTabText(4, L("Report"));
+    tabs_->setTabText(5, L("History"));
+    tabs_->setTabText(6, L("Log"));
+    pathProblems_->setText(L("Only problems"));
+    pathProblems_->setToolTip(L("Hide safe changes and what only they reach"));
+    pathSearch_->setPlaceholderText(L("Find a table or DAG"));
+    pathAll_->setText(L("Show all"));
+    pathFit_->setText(L("Fit"));
+    {
+        const bool dark = themeIsDark();
+        auto chip = [](const QString& bg, const QString& fg, const QString& border, const QString& text) {
+            return QString("<span style=\"background:%1; color:%2; border:1px solid %3;\">&nbsp;%4&nbsp;</span>")
+                .arg(bg, fg, border, text.toHtmlEscaped());
+        };
+        const QString fg = dark ? "#e6edf3" : "#1f2328";
+        pathLegend_->setText(chip(dark ? "#3c1618" : "#ffebe9", fg, dark ? "#ff7b72" : "#cf222e", L("changed: breaking")) + " " +
+                             chip(dark ? "#3b2a00" : "#fff8c5", fg, dark ? "#e3b341" : "#9a6700", L("changed: attention")) + " " +
+                             chip(dark ? "#3d1d00" : "#fff1e5", fg, dark ? "#ffa657" : "#bc4c00", L("at risk below")) + " " +
+                             "<span style=\"color:" + QString(dark ? "#ff7b72" : "#cf222e") + "; font-weight:600;\">" +
+                             QString::fromUtf8("× ") + L("fails").toHtmlEscaped() + "</span>" +
+                             "&nbsp;&nbsp;<span style=\"color:" + themeMuted().name() + ";\">" +
+                             L("A thick border is a final mart. A click on a card keeps only its path.").toHtmlEscaped() +
+                             "</span>");
+        pathLegend_->setToolTip(L("A thick border is a final mart. A click on a card keeps only its path."));
+    }
     recalc_->setHeaderLabels({L("Table and columns"), L("Hop"), L("From"), L("How it is computed now")});
     histRangeLabel_->setText(L("Branch"));
     histRange_->setToolTip(L("A branch, a tag or a range such as v1.0..main"));
@@ -791,6 +881,8 @@ void MainWindow::retranslate() {
                          "</div></body></html>");
         changeDetails_->clear();
         entityDetails_->clear();
+        path_->clearGraph();
+        pathDetails_->clear();
     }
     if (status_->text().isEmpty() || !last_) status_->setText(L("Ready"));
 }
@@ -1015,7 +1107,7 @@ void MainWindow::onFinished(std::shared_ptr<RunOutput> out) {
         if (fresh) {
             log(L("error: ") + qs(out->error));
             status_->setText(L("Error"));
-            tabs_->setCurrentIndex(5);
+            tabs_->setCurrentIndex(6);
             QMessageBox::warning(this, "dag2impact", qs(out->error));
         }
         return;
@@ -1058,6 +1150,7 @@ void MainWindow::onFinished(std::shared_ptr<RunOutput> out) {
     summary_->setText(notes.join(QString::fromUtf8("   ·   ")));
 
     fillChanges();
+    fillPath();
     fillRadius();
     fillRecalc();
     renderReport();
@@ -1183,6 +1276,11 @@ void MainWindow::showChange(QTreeWidgetItem* item) {
             objects.push_back(c.object);
         }
     }
+    {
+        std::string target = data < 0 ? a.broken[static_cast<size_t>(-1 - data)].table : a.changes[static_cast<size_t>(data)].object;
+        html += "<p><a href=\"path:" + qs(target).toHtmlEscaped() + "\"><b>" + L("Show the path on the graph") +
+                QString::fromUtf8(" →</b></a></p>");
+    }
     // Downstream of the objects of this change.
     QStringList down;
     for (const auto& im : a.impacted) {
@@ -1212,6 +1310,146 @@ void MainWindow::showChange(QTreeWidgetItem* item) {
         html += "<p>" + L("Owners") + ": " + w.join(", ") + "</p>";
     }
     changeDetails_->setHtml(html + "</body></html>");
+}
+
+void MainWindow::fillPath() {
+    if (!last_ || !last_->ok) {
+        path_->clearGraph();
+        pathDetails_->clear();
+        return;
+    }
+    const imp::Analysis& a = last_->result.analysis;
+    const std::string lang = language() == Lang::Ru ? "ru" : "en";
+    imp::PathOptions po;
+    po.safeSeeds = !pathProblems_->isChecked();
+    path_->setGraph(imp::impactPath(a, lang, po), lang);
+    if (path_->selected() < 0) showPathNode(-1);
+}
+
+void MainWindow::openPath(const std::string& id) {
+    tabs_->setCurrentIndex(0);
+    if (path_->selectId(id)) return;
+    // Hidden by "Only problems": show everything and try again.
+    if (pathProblems_->isChecked()) {
+        pathProblems_->setChecked(false);
+        path_->selectId(id);
+    }
+}
+
+void MainWindow::showPathNode(int index) {
+    const imp::PathGraph& g = path_->graph();
+    if (!last_ || !last_->ok || g.nodes.empty()) {
+        pathDetails_->clear();
+        return;
+    }
+    const std::string lang = language() == Lang::Ru ? "ru" : "en";
+    const QString muted = themeMuted().name();
+    auto link = [&](int i) {
+        const imp::PathNode& n = g.nodes[static_cast<size_t>(i)];
+        QString t = n.kind == "mr" ? QString("MR") : qs(n.title).toHtmlEscaped();
+        if (n.kind == "dag") t = "DAG " + t;
+        QString style = n.state == "fails" || (n.state == "changed" && n.level == imp::Level::Breaking)
+                            ? " style=\"color:" + levelColor(imp::Level::Breaking).name() + "\""
+                            : QString();
+        QString a = "<a href=\"pn:" + QString::number(i) + "\"" + style + "><code>" + t + "</code></a>";
+        if (n.final) a = "<b>" + a + "</b>";
+        if (n.state == "fails") a += QString::fromUtf8(" ×");
+        return a;
+    };
+    auto toneCss = [&](int tone) {
+        if (tone == 3) return levelColor(imp::Level::Breaking).name();
+        if (tone == 2) return levelColor(imp::Level::Warning).name();
+        if (tone == 1) return levelColor(imp::Level::Safe).name();
+        if (tone == 4) return muted;
+        return QString();
+    };
+    QString html = "<html><body style=\"margin: 6px 8px;\">";
+    if (index < 0 || static_cast<size_t>(index) >= g.nodes.size()) {
+        html += "<p><b>" + L("Path from the MR") + "</b></p><p style=\"color:" + muted + "\">" +
+                L("Columns from left to right: the MR, the files it changes, the tables and DAGs they change, and "
+                  "everything below them down to the final marts. Click a card to keep only its path.") +
+                "</p>";
+        auto chains = imp::pathChains(g, 15);
+        QStringList rows;
+        for (const auto& ch : chains) {
+            if (ch.size() < 3) continue;
+            QStringList parts;
+            for (int i : ch) {
+                if (g.nodes[static_cast<size_t>(i)].kind != "mr") parts << link(i);
+            }
+            rows << parts.join(QString::fromUtf8(" → "));
+        }
+        if (!rows.isEmpty()) {
+            html += "<p><b>" + L("Ways to the final marts") + "</b></p><p>" + rows.join("<br><br>") + "</p>";
+        } else {
+            html += "<p style=\"color:" + muted + "\">" + L("The changes reach no final mart.") + "</p>";
+        }
+        pathDetails_->setHtml(html + "</body></html>");
+        return;
+    }
+    const imp::PathNode& n = g.nodes[static_cast<size_t>(index)];
+    html += "<p><code><b style=\"font-size: 11pt;\">" + (n.kind == "mr" ? QString("MR") : qs(n.title).toHtmlEscaped()) +
+            "</b></code></p>";
+    if (!n.sub.empty()) html += "<p style=\"color:" + muted + "\">" + qs(n.sub).toHtmlEscaped() + "</p>";
+    QString state;
+    QColor sc = levelColor(n.level);
+    if (n.state == "fails") state = L("Will fail at run time"), sc = levelColor(imp::Level::Breaking);
+    else if (n.state == "changed") state = L("Changed in the MR") + ": " + levelLabel(n.level);
+    else if (n.state == "reached") state = L("At risk: %1 from the change").arg(hopsText(n.hop));
+    else if (n.state == "file") state = L("Changed file");
+    if (!state.isEmpty()) html += "<p><b style=\"color:" + sc.name() + "\">" + state.toHtmlEscaped() + "</b></p>";
+    if (!n.lines.empty()) {
+        QStringList lines;
+        for (const auto& l : n.lines) {
+            QString c = toneCss(l.tone);
+            lines << (c.isEmpty() ? QString() : "<span style=\"color:" + c + "\">") + qs(l.text).toHtmlEscaped() +
+                         (c.isEmpty() ? QString() : "</span>");
+        }
+        html += "<p>" + lines.join("<br>") + "</p>";
+    }
+    if (n.kind != "mr") {
+        auto chain = imp::pathTo(g, index);
+        QStringList parts;
+        for (int i : chain) parts << link(i);
+        html += "<p><b>" + L("Path from the MR") + "</b><br>" + parts.join(QString::fromUtf8(" → ")) + "</p>";
+    }
+    // Below: every node reached from this one, the final marts first.
+    std::vector<char> down(g.nodes.size(), 0);
+    std::vector<int> queue{index};
+    down[static_cast<size_t>(index)] = 1;
+    for (size_t q = 0; q < queue.size(); ++q) {
+        for (const auto& e : g.edges) {
+            if (e.from == queue[q] && !down[static_cast<size_t>(e.to)]) {
+                down[static_cast<size_t>(e.to)] = 1;
+                queue.push_back(e.to);
+            }
+        }
+    }
+    QStringList marts, others;
+    for (size_t i = 1; i < queue.size(); ++i) {
+        const imp::PathNode& m = g.nodes[static_cast<size_t>(queue[i])];
+        if (m.kind == "file") continue;
+        (m.final ? marts : others) << link(queue[i]);
+    }
+    if (!marts.isEmpty()) html += "<p><b>" + L("Final marts below") + "</b> (" + QString::number(marts.size()) + ")<br>" + marts.join("<br>") + "</p>";
+    if (!others.isEmpty())
+        html += "<p><b>" + L("Also below") + "</b> (" + QString::number(others.size()) + ")<br>" + others.join(", ") + "</p>";
+    if (marts.isEmpty() && others.isEmpty() && n.kind != "mr" && n.kind != "file")
+        html += "<p style=\"color:" + muted + "\">" + L("Nothing below it in the graph.") + "</p>";
+    if (!n.owners.empty()) {
+        QStringList w;
+        for (const auto& o : n.owners) w << qs(o).toHtmlEscaped();
+        html += "<p>" + L("Owners") + ": " + w.join(", ") + "</p>";
+    }
+    if (!n.files.empty() && n.kind != "file") {
+        QStringList files;
+        for (size_t i = 0; i < n.files.size() && i < 6; ++i) files << "<code>" + qs(n.files[i]).toHtmlEscaped() + "</code>";
+        html += "<p style=\"color:" + muted + "\">" + files.join("<br>") + "</p>";
+    } else if (n.kind == "file" && !n.files.empty()) {
+        html += "<p style=\"color:" + muted + "\"><code>" + qs(n.files[0]).toHtmlEscaped() + "</code></p>";
+    }
+    html += "<p><a href=\"all\">" + L("Show the whole graph") + "</a></p>";
+    pathDetails_->setHtml(html + "</body></html>");
 }
 
 void MainWindow::fillRadius() {
@@ -1506,7 +1744,7 @@ void MainWindow::onHistory(std::shared_ptr<HistoryOutput> out) {
     lastHistory_ = out;
     histReportBtn_->setEnabled(true);
     fillHistory();
-    tabs_->setCurrentIndex(4);
+    tabs_->setCurrentIndex(5);
     const auto& h = out->history;
     status_->setText(L("History: %1 commits in %2 s").arg(h.steps.size()).arg(out->seconds, 0, 'f', 1));
 }
@@ -1823,12 +2061,19 @@ int MainWindow::selfTest(const QString& output) {
     }
     // Every view must have content; switch the language to check both translations.
     bool ok = changes_->topLevelItemCount() > 0 && radius_->topLevelItemCount() > 0 && diagram_->hasGraph() &&
+              path_->hasGraph() && !pathDetails_->toPlainText().isEmpty() &&
               !report_->toPlainText().isEmpty() && !changeDetails_->toPlainText().isEmpty() &&
               !out->result.written.empty() &&
               (out->result.analysis.recalc.empty() || recalc_->topLevelItemCount() > 0);
     const Lang was = language();
     setLanguage(was == Lang::Ru ? 0 : 1);
-    ok = ok && changes_->topLevelItemCount() > 0 && !report_->toPlainText().isEmpty();
+    ok = ok && changes_->topLevelItemCount() > 0 && !report_->toPlainText().isEmpty() && path_->hasGraph();
+    for (int i = 0; i < static_cast<int>(path_->graph().nodes.size()); ++i) path_->selectNode(i, false);
+    ok = ok && !pathDetails_->toPlainText().isEmpty();
+    path_->selectNode(-1, false);
+    pathProblems_->setChecked(true);
+    ok = ok && path_->hasGraph();
+    pathProblems_->setChecked(false);
     radiusView_->setCurrentIndex(1);
     ok = ok && radius_->topLevelItemCount() > 0;
     radiusView_->setCurrentIndex(0);
@@ -1848,11 +2093,20 @@ int MainWindow::screenshot(const QString& png) {
     QApplication::processEvents();
     bool ok = true;
     const QString base = png.endsWith(".png") ? png.left(png.size() - 4) : png;
-    const QString names[] = {base + ".png", base + "-radius.png", base + "-recalc.png", base + "-report.png"};
-    for (int tab = 0; tab < 4; ++tab) {
+    const QString names[] = {base + "-path.png", base + "-changes.png", base + "-radius.png", base + "-recalc.png",
+                             base + "-report.png"};
+    for (int tab = 0; tab < 5; ++tab) {
         tabs_->setCurrentIndex(tab);
         QApplication::processEvents();
-        if (tab == 1) {
+        if (tab == 0) {
+            // The path of the worst final mart, as a user would click it.
+            auto chains = imp::pathChains(path_->graph(), 1);
+            ok = path_->toImage(3000).save(base + "-path-full.png") && ok;
+            path_->zoomToReadable();
+            path_->selectNode(chains.empty() ? -1 : chains[0].back(), false);
+            QApplication::processEvents();
+        }
+        if (tab == 2) {
             diagram_->zoomToFit();
             QApplication::processEvents();
         }
@@ -1865,7 +2119,7 @@ int MainWindow::screenshot(const QString& png) {
         opt.lang = language() == Lang::Ru ? "ru" : "en";
         onHistory(runHistoryAnalysis(opt, "HEAD", histMax_->value()));
         if (history_->topLevelItemCount() > 1) history_->setCurrentItem(history_->topLevelItem(1));
-        tabs_->setCurrentIndex(4);
+        tabs_->setCurrentIndex(5);
         QApplication::processEvents();
         ok = grab().save(base + "-history.png") && ok;
     }
