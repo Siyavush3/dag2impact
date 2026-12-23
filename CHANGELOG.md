@@ -4,22 +4,7 @@ All notable changes to this project are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
-
-### Added
-
-- The path of an error from the MR: the changed files, the tables and DAGs
-  they change, everything below them and the final marts, in columns from left
-  to right. Nodes that will fail at run time (they still read a dropped table,
-  column or value) are marked, and broken links are drawn as dashed red edges.
-- The app opens on this graph ("Error path"): a click on a card keeps only its
-  path, the panel on the right lists the way from the MR and the marts below.
-  "Only problems" hides safe changes; a double-click on a change opens its path.
-- The HTML report draws the same graph; a click on a card highlights its path.
-- The Markdown comment lists the paths from the MR to every final mart and
-  adds the graph as a Mermaid diagram, which GitHub and GitLab draw.
-
-## [0.1.0] - 2026-12-19
+## [0.1.0] - 2026-12-23
 
 First release.
 
@@ -38,6 +23,13 @@ First release.
 - Broken links: dropped, renamed or no longer written tables that code still
   reads; dropped columns and removed `Enum` values that code still uses, with
   the file and the line.
+- The path of an error from the MR: the changed files, the tables and DAGs
+  they change, everything below them and the final marts, in columns from left
+  to right. Nodes that will fail at run time (they still read a dropped table,
+  column or value) are marked, and broken links are drawn as dashed red edges.
+  The app opens on this graph, the HTML report draws it with a click to
+  highlight a path, and the Markdown comment lists the paths to every final
+  mart with a Mermaid diagram.
 - Reviewers from `owners.yml` and `CODEOWNERS`.
 - Output: Markdown for a pull request comment, JSON for CI gates, an HTML report
   (light and dark) and a draw.io diagram colored by hop (`--impact-only`).
@@ -57,8 +49,9 @@ First release.
   `history.md`, `history.json` and `history.html`: commits, their changes and
   the life of every table, column, DAG and parameter.
 - Desktop app (Qt 6 / Qt 5.15): two folders or a git repository with branch and
-  commit lists, summary cards, changes with a level filter, blast radius tree
-  and graph, recalculation, history of a branch, report, "Copy Markdown for the
+  commit lists, summary cards, the error path graph (a click on a card keeps
+  only its path, "Only problems", a double-click on a change opens its path),
+  changes with a level filter, blast radius tree and graph, recalculation, history of a branch, report, "Copy Markdown for the
   PR", "Open in draw.io", light and dark themes, English and Russian.
 - Windows installer (x64 and x86) with an optional PATH entry and an Explorer
   folder menu item; `.deb` and `tar.gz` for Linux, an app bundle for macOS.
